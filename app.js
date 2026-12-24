@@ -58,6 +58,43 @@ const warmup=phaseExercise("__warmup","Aufwärmen",5,"Locker gehen oder auf der 
 const cooldown=phaseExercise("__cooldown","Cool-down",5,"Tempo langsam reduzieren und bei Bedarf angenehm dehnen.");
 // Classic bodyweight quest selection. Existing state.version remains 3.
 const CLASSIC_STYLE="classic-v1";
+const QUEST_SCORE_LEGACY="actual-v1";
+const QUEST_SCORE_MODE="actual-v2";
+const QUEST_MAX_PENALTY=20;
+const QUEST_BASE_XP=20;
+const QUEST_MAX_XP=30;
+const QUEST_ACTUAL_LIMIT=20000;
+const questGoal=q=>Math.max(1,Math.round(q.amount*q.sets));
+function questReward(actual,goal,mode=QUEST_SCORE_MODE){
+ const ratio=Math.max(0,actual/Math.max(1,goal));
+ if(ratio<1){
+   const penalty=Math.max(1,Math.ceil(QUEST_MAX_PENALTY*Math.pow(1-ratio,1.5)-1e-10));
+   // Prior completed partial entries are evaluated under their original EP rules.
+   return mode===QUEST_SCORE_LEGACY?Math.max(0,QUEST_BASE_XP-penalty):-penalty;
+ }
+ // The optional bonus tops out at 150% completion. No extra points for going further.
+ return Math.min(QUEST_MAX_XP,QUEST_BASE_XP+Math.floor(Math.min(.5,ratio-1)*20+1e-10));
+}
+function resetQuestScore(q){
+ if(!classicExercise(q))return false;
+ const changed=q.scoreMode!==QUEST_SCORE_MODE||q.xp!==QUEST_BASE_XP||q.actualTotal!=null;
+ q.scoreMode=QUEST_SCORE_MODE;q.xp=QUEST_BASE_XP;delete q.actualTotal;
+ return changed;
+}
+function actualQuest(q){return [QUEST_SCORE_LEGACY,QUEST_SCORE_MODE].includes(q.scoreMode)}
+function recordQuestResult(q,actual){
+ if(!q||q.status!=="open"||!actualQuest(q)||!Number.isInteger(actual)||actual<0||actual>QUEST_ACTUAL_LIMIT)return false;
+ q.scoreMode=QUEST_SCORE_MODE;q.actualTotal=actual;q.xp=questReward(actual,questGoal(q),q.scoreMode);
+ q.status="done";q.completedAt=new Date().toISOString();q.curveVersion=3;return true;
+}
+function validQuestScore(q){
+ // Completed quests from older releases keep their original, fixed XP.
+ if(q.scoreMode==null)return q.actualTotal==null&&[10,15,20].includes(q.xp);
+ if(!actualQuest(q)||!classicExercise(q))return false;
+ if(q.status==="done")return Number.isInteger(q.actualTotal)&&q.actualTotal>=(q.scoreMode===QUEST_SCORE_LEGACY?1:0)&&q.actualTotal<=QUEST_ACTUAL_LIMIT&&q.xp===questReward(q.actualTotal,questGoal(q),q.scoreMode);
+ if(q.status==="skipped"&&q.actualTotal===0)return q.scoreMode===QUEST_SCORE_LEGACY&&q.xp===0;
+ return ["open","skipped"].includes(q.status)&&q.actualTotal==null&&q.xp===QUEST_BASE_XP;
+}
 const classicIds=new Set(["kneepush","pronew","minisquat","squat","heel","reverselunge","sidelying","bridge","bird","deadbug","kneeplank","heeltap","crunch","push","situp","plank"]);
 const defaultIds=new Set(defaults.map(e=>e.id));
 const legacyNonClassicIds=new Set(["wall","incline","row","curl","chair","stepup","hip","brace","wallplank","bike"]);
@@ -188,7 +225,7 @@ function exerciseQuest(focus,exclude=[],blockedBuckets=[]){
  const light=daily().kind!=="strength";
  const e=shuffle(pool(focus,light).filter(e=>!exclude.includes(e.id)&&!blockedBuckets.includes(bucketFor(e))))[0];
  if(!e)return null;
- return makeQuest(e,light?{sets:1,minutes:Math.min(e.minutes,4)}:{});
+ return makeQuest(e,{...(light?{sets:1,minutes:Math.min(e.minutes,4)}:{}),xp:QUEST_BASE_XP,scoreMode:QUEST_SCORE_MODE});
 }
 function kindForDate(key){const wd=new Date(key+"T12:00:00Z").getUTCDay();return wd===0?"recovery":[1,3,5].includes(wd)?"strength":"cardio"}
 const kindNames={strength:"Ganzkörpertraining",cardio:"Leichte Körpergewichtsübungen",recovery:"Optionale Erholung"};
@@ -217,7 +254,7 @@ function plan(kind,excluded=[],maxCount=null){
  const budget=count===0?0:Math.min(target,Math.round(target*chosen.length/fullCount));
  return chosen.map((e,i)=>{
    const minutes=light?Math.min(e.minutes,4):Math.max(1,Math.floor(budget/Math.max(1,chosen.length))+(i<budget%Math.max(1,chosen.length)?1:0));
-   return makeQuest(e,{sets:light?1:e.sets,minutes,xp:kind==="recovery"?10:15});
+   return makeQuest(e,{sets:light?1:e.sets,minutes,xp:QUEST_BASE_XP,scoreMode:QUEST_SCORE_MODE});
  });
 }
 function classicizeToday(d){
@@ -240,7 +277,11 @@ function classicizeToday(d){
 function daily(){
  const key=dateKey();
  if(!state.days[key]){const kind=kindForDate(key);state.days[key]={date:key,rest:kind==="recovery",kind,questStyle:CLASSIC_STYLE,quests:plan(kind)};save()}
- else if(classicizeToday(state.days[key]))save();
+ else{
+   let changed=classicizeToday(state.days[key]);
+   for(const q of state.days[key].quests)if(q.status==="open"&&resetQuestScore(q))changed=true;
+   if(changed)save();
+ }
  return state.days[key];
 }
 function allQuests(){return Object.values(state.days).flatMap(d=>d.quests)}
@@ -274,17 +315,18 @@ function scoreEvents(){
  return events.sort((a,b)=>Number(b.legacy)-Number(a.legacy)||a.time.localeCompare(b.time)||a.type.localeCompare(b.type)||a.id.localeCompare(b.id));
 }
 function stats(){
- const done=allQuests().filter(q=>q.status==="done");
- let xp=0,earned=0,stepNet=0,converted=false;const applied={};
+ const done=allQuests().filter(q=>q.status==="done"&&q.actualTotal!==0);
+ let xp=0,earned=0,stepNet=0,converted=false;const applied={},questApplied={};
  for(const ev of scoreEvents()){
   if(!ev.legacy&&!converted){xp=convertLegacyXp(xp);converted=true}
   const previous=xp;
   if(ev.delta>=0){xp+=ev.delta;earned+=ev.delta}else{const floor=ev.legacy?Math.floor(xp/100)*100:levelInfo(xp).floor;xp=Math.max(floor,xp+ev.delta)}
   if(ev.type==="step"){applied[ev.id]=xp-previous;stepNet+=xp-previous}
+  if(ev.type==="quest")questApplied[ev.id]=xp-previous;
  }
  if(!converted)xp=convertLegacyXp(xp);
  const info=levelInfo(xp),ranks=["Rekrut","Entdecker","Abenteurer","Wächter","Veteran","Held","Legende"];
- return {done:done.length,xp,earned,...info,rank:ranks[Math.min(ranks.length-1,Math.floor((info.level-1)/3))],active:new Set([...Object.values(state.days).filter(d=>d.quests.some(q=>q.status==="done")).map(d=>d.date),...Object.keys(state.swims)]).size,stepNet,applied};
+ return {done:done.length,xp,earned,...info,rank:ranks[Math.min(ranks.length-1,Math.floor((info.level-1)/3))],active:new Set([...Object.values(state.days).filter(d=>d.quests.some(q=>q.status==="done"&&q.actualTotal!==0)).map(d=>d.date),...Object.keys(state.swims)]).size,stepNet,applied,questApplied};
 }
 function signed(n){return n>0?"+"+n:n<0?"−"+Math.abs(n):"0"}
 function weight(){let sorted=[...state.weights].sort((a,b)=>a.date.localeCompare(b.date));return sorted.length?sorted.at(-1).value:state.profile.start}
@@ -293,11 +335,27 @@ function heading(title,subtitle,actions=""){return '<div class="page-heading"><d
 function button(label,action,style="",extra=""){return '<button class="button '+style+'" data-action="'+action+'" '+extra+'>'+label+'</button>'}
 function metric(symbol,value,label,color=""){return '<div class="metric"><div class="metric-symbol '+color+'" aria-hidden="true">'+symbol+'</div><div><strong>'+value+'</strong><small>'+label+'</small></div></div>'}
 function fmtAmount(q){return (q.sets>1? q.sets+" × ":"")+fmt(q.amount)+" "+q.unit}
+function resultAmount(q){return fmt(q.actualTotal)+" / "+fmt(questGoal(q))+" "+q.unit}
+function amountEachSide(q){return /je\s+(Seite|Bein|Arm)/i.test(q.name)}
+function currentQuest(id){return state.days[dateKey()]?.quests.find(x=>x.id===id)}
+function questAwardText(q,actual){
+ const raw=questReward(actual,questGoal(q),QUEST_SCORE_MODE);
+ if(raw<0){
+   const possible=Math.max(raw,-stats().progress);
+   return signed(raw)+" EP"+(possible!==raw?" · mit Level-Schutz: "+signed(possible)+" EP":" · Ziel nicht erreicht");
+ }
+ return signed(raw)+" EP"+(raw===QUEST_BASE_XP?" · Ziel erreicht":" · "+signed(raw-QUEST_BASE_XP)+" Bonus-EP");
+}
+function questResultDialog(q){
+ if(!q||q.status!=="open"||!actualQuest(q))return;
+ const goal=questGoal(q),unit=q.unit==="Sek."?"Sekunden":"Wiederholungen",side=amountEachSide(q);
+ dialog("Ergebnis eintragen",q.name+" · Ziel: "+fmtAmount(q)+" = "+fmt(goal)+" "+unit+(side?" je Seite":""),formWrap("quest-result-form",'<input type="hidden" name="id" value="'+q.id+'">'+field("quest-actual","Tatsächlich geschafft ("+unit+(side?" je Seite":"")+", alle Sätze)",'<input id="quest-actual" name="actual" type="number" min="0" max="'+QUEST_ACTUAL_LIMIT+'" step="1" required value="'+goal+'">')+(side?'<p class="panel-note">Bei unterschiedlichen Seiten die niedrigere Anzahl eintragen.</p>':'')+'<section class="panel"><div class="section-title"><h3>Deine EP</h3><span class="xp" id="quest-xp-preview" role="status">'+esc(questAwardText(q,goal))+'</span></div><p class="panel-note">Bei nicht erreichtem Ziel: bis zu −20 EP. 100 % = +20 EP, ab 150 % maximal +30 EP. Abzüge können ein Level nicht rückgängig machen. Mehr ist freiwillig. Bei Schmerzen, Müdigkeit oder Bedarf kannst du kostenlos aussetzen.</p></section><div class="form-actions" style="justify-content:flex-start">'+button("Heute aussetzen (0 EP)","skip","subtle sm",'type="button" data-id="'+q.id+'"')+'</div>',"Ergebnis speichern"));
+}
 function guideDetails(details){
  if(!Array.isArray(details)||!details.length)return "";
  return '<details class="exercise-details"><summary>Ausführung &amp; Tipps</summary><ol>'+details.map(d=>'<li>'+esc(d)+'</li>').join("")+'</ol></details>';
 }
-function questCard(q){const g=groups[q.group]||groups.mobility;return '<article class="quest '+q.status+'"><div class="quest-icon '+g.color+'" aria-hidden="true">'+g.icon+'</div><div><h3>'+esc(q.name)+'</h3><p><strong>'+esc(fmtAmount(q))+'</strong> · '+g.label+' · ca. '+fmt(q.minutes)+' Min.'+'</p>'+(q.note?'<p>'+esc(q.note)+'</p>':'')+(q.swimDate&&q.status==="done"?'<p class="accent">✓ Schwimmen angerechnet</p>':'')+guideDetails(q.details)+'</div><div class="quest-action"><span class="xp">'+(q.status==="done"?"✓ +":"+")+q.xp+' EP</span>'+(q.status==="open"?button("Erledigt","done","primary",'data-id="'+q.id+'"')+'<button class="textlink" data-action="adjust" data-id="'+q.id+'">Anpassen</button>':q.status==="done"?'<span class="pill">Geschafft</span><button class="textlink" data-action="undo" data-id="'+q.id+'">Rückgängig</button>':'<span class="pill inactive">Ausgesetzt</span><button class="textlink" data-action="restore" data-id="'+q.id+'">Reaktivieren</button>')+'</div></article>'}
+function questCard(q,s){const g=groups[q.group]||groups.mobility;const raw=q.status==="skipped"?0:q.xp,applied=q.status==="done"?(s?.questApplied[q.id]??raw):raw;return '<article class="quest '+q.status+'"><div class="quest-icon '+g.color+'" aria-hidden="true">'+g.icon+'</div><div><h3>'+esc(q.name)+'</h3><p><strong>'+esc(fmtAmount(q))+'</strong> · '+g.label+' · ca. '+fmt(q.minutes)+' Min.'+'</p>'+(q.note?'<p>'+esc(q.note)+'</p>':'')+(actualQuest(q)&&Number.isInteger(q.actualTotal)?'<p class="accent">Erfasst: '+esc(resultAmount(q))+(amountEachSide(q)?' je Seite':'')+'</p>':'')+(q.swimDate&&q.status==="done"?'<p class="accent">✓ Schwimmen angerechnet</p>':'')+guideDetails(q.details)+'</div><div class="quest-action"><span class="'+(applied<0||raw<0?"penalty":"xp")+'">'+signed(applied)+' EP</span>'+(q.status==="done"&&applied!==raw?'<span class="panel-note">Level-Schutz ('+signed(raw)+' EP)</span>':"")+(q.status==="open"?button(actualQuest(q)?"Ergebnis eintragen":"Erledigt","done","primary",'data-id="'+q.id+'"')+'<button class="textlink" data-action="adjust" data-id="'+q.id+'">Anpassen</button>':q.status==="done"?'<span class="pill">'+(actualQuest(q)&&q.actualTotal===0?'Nicht geschafft':actualQuest(q)&&q.actualTotal<questGoal(q)?'Teilziel erfasst':'Geschafft')+'</span><button class="textlink" data-action="undo" data-id="'+q.id+'">Rückgängig</button>':'<span class="pill inactive">Ausgesetzt</span><button class="textlink" data-action="restore" data-id="'+q.id+'">Reaktivieren</button>')+'</div></article>'}
 function goalCard(){const {start,target}=state.profile;return '<section class="panel"><div class="eyebrow">Gewichtsentwicklung</div><div class="weight-big">'+fmt(weight())+' <span>kg</span></div><div class="bar" role="progressbar" aria-label="Gewichtsverlauf zum persönlichen Ziel" aria-valuenow="'+Math.round(weightPercent())+'" aria-valuemin="0" aria-valuemax="100"><span style="width:'+weightPercent()+'%"></span></div><div class="mini-labels"><span>Start: '+fmt(start)+' kg</span><span>Ziel: '+fmt(target)+' kg</span></div><div class="progress-sub"><span>Persönliches Ziel</span><strong>'+Math.round(weightPercent())+'%</strong></div><div style="margin-top:15px">'+button("+ Gewicht eintragen","add-weight","wide")+'</div><p class="panel-note">Gewicht ist nur ein Teil deines Fortschritts. Dafür gibt es keine EP.</p></section>'}
 
 function stepsCard(){
@@ -323,12 +381,12 @@ function renderQuests(){
  const duration=d.quests.reduce((a,q)=>a+(q.status==="skipped"?0:q.minutes||0),0),doneTime=d.quests.filter(q=>q.status==="done").reduce((a,q)=>a+(q.minutes||0),0);
  return heading("Hey, "+esc(state.profile.name)+"! <span class='accent'>✦</span>","Dein nächstes Level beginnt mit einem kleinen Schritt.")+
  '<section class="hero"><div class="level-emblem"><div class="level-number"><small>LEVEL</small>'+s.level+'</div></div><div class="hero-content"><div class="eyebrow">Dein Charakter</div><div class="hero-title"><strong>'+s.rank+'</strong><span>Level '+s.level+'</span></div><p>'+s.xp+' EP im Spielstand · '+s.earned+' EP verdient</p><div class="bar" role="progressbar" aria-label="EP bis zum nächsten Level" aria-valuenow="'+s.progress+'" aria-valuemin="0" aria-valuemax="'+s.cost+'"><span style="width:'+(s.progress/s.cost*100)+'%"></span></div><div class="bar-labels"><span>'+s.progress+' / '+fmt(s.cost)+' EP</span><span>'+fmt(s.cost-s.progress)+' EP bis Level '+(s.level+1)+'</span></div></div></section>'+
- '<div class="metrics">'+metric("◈",done+" / "+d.quests.length,"Quests heute")+metric("✦",doneTime+" / "+duration+" Min.","Trainingszeit (ca.)","purple")+metric("↗",s.active,"Aktive Tage","amber")+'</div>'+
+ '<div class="metrics">'+metric("◈",done+" / "+d.quests.length,"Ergebnisse erfasst")+metric("✦",doneTime+" / "+duration+" Min.","Trainingszeit (ca.)","purple")+metric("↗",s.active,"Aktive Tage","amber")+'</div>'+
  '<div class="grid-main"><section><div class="section-title"><div><h2>Deine Tagesquests</h2><p>'+kindNames[d.kind]+' · ca. '+duration+' Minuten inkl. Pausen</p></div><div class="quest-actions-top">'+button(d.rest?"Trainingstag":"Erholungstag",d.rest?"training":"rest","subtle sm")+'</div></div>'+
- (d.rest?'<div class="rest-note">Optionale leichte Körpergewichtsübungen. Du darfst auch komplett pausieren, ohne Quests nachzuholen.</div>':'<div class="rest-note workout-note">Körpergewichtsübungen mit Sätzen und Wiederholungen. Pausiere zwischen den Sätzen nach Bedarf. Beginne locker; die geschätzte Zeit enthält auch Pausen.</div>')+
- (d.quests.length?'<div class="quest-list">'+d.quests.map(questCard).join("")+'</div>':'<div class="empty">Keine passenden Übungen aktiviert. '+button("Übungen verwalten","go-exercises","sm")+'</div>')+
+ (d.rest?'<div class="rest-note">Optionale leichte Körpergewichtsübungen. Du darfst auch komplett pausieren, ohne Quests nachzuholen.</div>':'<div class="rest-note workout-note">Körpergewichtsübungen mit Sätzen und Wiederholungen. Ziel erreicht: +20 EP. Darunter bis zu −20 EP; freiwilliger Bonus bis +30 EP. Abzüge können kein erreichtes Level zurücksetzen.</div>')+
+ (d.quests.length?'<div class="quest-list">'+d.quests.map(q=>questCard(q,s)).join("")+'</div>':'<div class="empty">Keine passenden Übungen aktiviert. '+button("Übungen verwalten","go-exercises","sm")+'</div>')+
  '<div class="workout-actions">'+button("Tagesplan neu ziehen","refresh-plan","subtle sm")+'</div><p class="panel-note">Passe Aufgaben an, wenn du mehr Zeit zur Erholung brauchst. Nicht bis zum Muskelversagen trainieren. Bei Schmerzen, Schwindel oder ungewöhnlicher Atemnot abbrechen.</p></section><div class="stack">'+stepsCard()+swimCard()+goalCard()+
- '<section class="panel note-panel"><strong>✦ Dein Tempo zählt</strong><p>Die Schrittwertung betrifft nur den Fortschritt im aktuellen Level. Ein bereits erreichtes Level geht nicht durch einen Schritt-Abzug verloren.</p></section></div></div>';
+ '<section class="panel note-panel"><strong>✦ Dein Tempo zählt</strong><p>Schritt- und Quest-Abzüge betreffen nur den Fortschritt im aktuellen Level. Ein bereits erreichtes Level geht durch einen Abzug nicht verloren.</p></section></div></div>';
 }
 function renderExercises(){const active=state.exercises.filter(classicExercise);const rows=filter==="archiv"?state.exercises.filter(e=>!classicExercise(e)):active.filter(e=>filter==="alle"||e.group===filter);return heading("Übungsbibliothek","Klassische Körpergewichtsübungen ohne Geräte. Öffne die Anleitung für die genaue Ausführung.",button("+ Neue Übung","new-exercise","primary"))+
  '<div class="filterbar">'+[["alle","Alle"],["strength","Kraft"],["core","Rumpf"],...(state.exercises.some(e=>!classicExercise(e))?[["archiv","Archiv"]]:[])].map(([k,v])=>button(v,"filter","sm "+(filter===k?"active":""),'data-id="'+k+'"')).join("")+'</div>'+
@@ -348,7 +406,7 @@ function renderSteps(){
  '<p class="panel-note">Einträge sind bis zum Tagesabschluss veränderbar. Ältere offene Einträge werden beim nächsten Öffnen einmalig ausgewertet. Fehlende Einträge werden nicht als 0 Schritte gewertet.</p></section></div>';
 }
 function renderProgress(){const s=stats();const weights=[...state.weights].sort((a,b)=>b.date.localeCompare(a.date));const days=Object.values(state.days).filter(d=>d.quests.some(q=>q.status==="done")).sort((a,b)=>b.date.localeCompare(a.date));const achievements=[["✦","Erster Schritt","1 Quest erledigt",s.done>=1],["◆","Questjäger","10 Quests erledigt",s.done>=10],["↗","Dranbleiber","7 aktive Tage",s.active>=7],["★","Aufgestiegen","Level 5 erreicht",s.level>=5]];return heading("Dein Fortschritt","Schau zurück, wie weit du schon gekommen bist.",button("+ Gewicht eintragen","add-weight","primary"))+
- '<div class="metrics">'+metric("✦",s.xp,"EP-Spielstand")+metric("◈",s.level,"Aktuelles Level","purple")+metric("↗",s.active,"Aktive Tage","amber")+'</div><div class="two-col"><div class="stack"><section class="panel"><div class="section-title"><h2>Gewichtsverlauf</h2><span class="pill">'+fmt(weight())+' kg</span></div><div class="chart-wrap"><canvas id="weightChart" role="img" aria-label="Gewichtsverlauf; genaue Werte stehen in der Tabelle darunter"></canvas></div><div class="chart-legend"><span>Gewicht</span><span>Zielgewicht</span></div></section><section class="panel"><h3>Gewichtstagebuch</h3>'+(weights.length?'<table class="history-table"><thead><tr><th>Datum</th><th>Gewicht</th><th>Aktion</th></tr></thead><tbody>'+weights.map(w=>'<tr><td>'+dateLabel(w.date)+'</td><td>'+fmt(w.value)+' kg</td><td>'+button("×","delete-weight","subtle sm",'data-id="'+w.id+'" aria-label="Eintrag löschen"')+'</td></tr>').join("")+'</tbody></table>':'<div class="empty">Noch keine Einträge.</div>')+'</section></div><div class="stack"><section class="panel"><h3>Erfolge</h3><div class="badge-grid">'+achievements.map(([i,n,t,a])=>'<div class="achievement '+(a?"":"locked")+'"><span>'+i+'</span><strong>'+n+'</strong><small>'+t+(a?" · Erreicht":"")+'</small></div>').join("")+'</div></section><section class="panel"><h3>Quest-Chronik</h3>'+(days.length?days.slice(0,30).map(d=>{const qs=d.quests.filter(q=>q.status==="done");return '<div class="day-log"><div><strong>'+dateLabel(d.date)+'</strong><small>'+qs.map(q=>esc(q.name)+" ("+esc(fmtAmount(q))+")").join(", ")+'</small></div><span class="xp">+'+qs.reduce((a,q)=>a+q.xp,0)+' EP</span></div>'}).join(""):'<div class="empty">Deine erledigten Quests erscheinen hier.</div>')+'</section></div></div>'}
+ '<div class="metrics">'+metric("✦",s.xp,"EP-Spielstand")+metric("◈",s.level,"Aktuelles Level","purple")+metric("↗",s.active,"Aktive Tage","amber")+'</div><div class="two-col"><div class="stack"><section class="panel"><div class="section-title"><h2>Gewichtsverlauf</h2><span class="pill">'+fmt(weight())+' kg</span></div><div class="chart-wrap"><canvas id="weightChart" role="img" aria-label="Gewichtsverlauf; genaue Werte stehen in der Tabelle darunter"></canvas></div><div class="chart-legend"><span>Gewicht</span><span>Zielgewicht</span></div></section><section class="panel"><h3>Gewichtstagebuch</h3>'+(weights.length?'<table class="history-table"><thead><tr><th>Datum</th><th>Gewicht</th><th>Aktion</th></tr></thead><tbody>'+weights.map(w=>'<tr><td>'+dateLabel(w.date)+'</td><td>'+fmt(w.value)+' kg</td><td>'+button("×","delete-weight","subtle sm",'data-id="'+w.id+'" aria-label="Eintrag löschen"')+'</td></tr>').join("")+'</tbody></table>':'<div class="empty">Noch keine Einträge.</div>')+'</section></div><div class="stack"><section class="panel"><h3>Erfolge</h3><div class="badge-grid">'+achievements.map(([i,n,t,a])=>'<div class="achievement '+(a?"":"locked")+'"><span>'+i+'</span><strong>'+n+'</strong><small>'+t+(a?" · Erreicht":"")+'</small></div>').join("")+'</div></section><section class="panel"><h3>Quest-Chronik</h3>'+(days.length?days.slice(0,30).map(d=>{const qs=d.quests.filter(q=>q.status==="done");return '<div class="day-log"><div><strong>'+dateLabel(d.date)+'</strong><small>'+qs.map(q=>esc(q.name)+" ("+esc(actualQuest(q)&&Number.isInteger(q.actualTotal)?resultAmount(q):fmtAmount(q))+")").join(", ")+'</small></div><span class="'+(qs.reduce((a,q)=>a+(s.questApplied[q.id]??q.xp),0)<0?"penalty":"xp")+'">'+signed(qs.reduce((a,q)=>a+(s.questApplied[q.id]??q.xp),0))+' EP</span></div>'}).join(""):'<div class="empty">Deine erledigten Quests erscheinen hier.</div>')+'</section></div></div>'}
 function renderFood(){const meals=[...state.meals].sort((a,b)=>b.date.localeCompare(a.date)||b.created-a.created),todays=meals.filter(m=>m.date===dateKey());return heading("Ernährung","Ein unkompliziertes Essenstagebuch ohne Bewertung oder Pflichtziele.",button("+ Mahlzeit","add-meal","primary"))+
  '<div class="two-col"><section class="panel"><h2>Heute</h2>'+(todays.length?todays.map(mealRow).join(""):'<div class="empty">Noch keine Mahlzeiten notiert.<br>Was gab es heute?</div>')+'<div style="margin-top:16px">'+button("+ Mahlzeit notieren","add-meal","wide")+'</div></section><section class="panel"><h2>Letzte Einträge</h2>'+(meals.length?meals.slice(0,40).map(mealRow).join(""):'<div class="empty">Hier entsteht dein persönliches Tagebuch.</div>')+'</section></div><p class="panel-note">Du kannst ganz frei notieren, was du gegessen hast und wie du dich dabei gefühlt hast. Essen oder dein Gewicht beeinflussen weder EP noch Level.</p>'}
 function mealRow(m){return '<div class="list-row"><div><strong>'+esc(m.kind)+' · '+dateLabel(m.date)+'</strong><small class="meal-name">'+esc(m.text)+'</small>'+(m.note?'<small class="meal-name">'+esc(m.note)+'</small>':'')+'</div>'+button("×","delete-meal","subtle sm",'data-id="'+m.id+'" aria-label="Mahlzeit löschen"')+'</div>'}
@@ -358,7 +416,7 @@ function renderSettings(){const p=state.profile;return heading("Einstellungen","
  '<div class="field"><label for="duration">Geplante Trainingszeit</label><select id="duration" name="duration">'+[30,35,40,45].map(n=>'<option '+(p.workoutMinutes===n?"selected":"")+' value="'+n+'">'+n+' Minuten</option>').join("")+'</select><small>Richtwert an Krafttagen, inklusive Satzpausen. Leichte Tage sind bewusst kürzer; bei Bedarf weniger trainieren.</small></div>'+
  '<div class="field"><label for="difficulty">Aufgabenauswahl</label><select id="difficulty" name="difficulty"><option value="leicht" '+(p.difficulty==="leicht"?"selected":"")+'>Nur leichte Übungen</option><option value="normal" '+(p.difficulty==="normal"?"selected":"")+'>Leichte & normale Übungen</option></select><small>Mo, Mi und Fr Ganzkörpertraining; Di, Do und Sa leichte Körpergewichtsübungen; So optionale Erholung. Mengen lassen sich reduzieren.</small></div>'+
  '<div class="field"><label for="step-goal">Tägliches Schrittziel</label><input id="step-goal" name="stepGoal" type="number" min="500" max="20000" step="100" required value="'+p.stepGoal+'"><small>Standard: 8.000. Änderungen gelten für neue Einträge. Passe das Ziel an deine Belastbarkeit an.</small></div><button class="button primary wide" type="submit">Speichern</button></form></section><div class="stack"><section class="panel"><h2>Deine Daten</h2><p class="panel-note">Dein Spielstand wird in deiner persönlichen Cloud-Datenbank gespeichert und zwischen Geräten synchronisiert. Exportiere trotzdem gelegentlich ein Backup. Ein älterer lokaler Spielstand lässt sich hier importieren.</p><div class="stack" style="margin-top:17px">'+button("Backup herunterladen","backup","wide")+button("Backup importieren","import","wide")+'<input type="file" id="import-file" accept=".json,application/json" hidden></div></section>'+
- '<section class="panel"><h3>Levelaufstieg</h3><p class="panel-note">Level 1: 100 EP. Jedes nächste Level benötigt 10 % mehr (gerundet). Deine erreichten Level bleiben bei Schritt-Abzügen geschützt.</p></section><section class="panel"><h3>Übungsgrundlagen</h3><p class="panel-note">Die Zusammenstellung orientiert sich an seriösen Bewegungsempfehlungen, ist aber kein individueller medizinischer Trainingsplan.</p><ul class="sources-list"><li><a href="https://www.nhs.uk/live-well/exercise/strength-exercises/" target="_blank" rel="noopener noreferrer">NHS · Kraftübungen für den Einstieg</a></li><li><a href="https://www.nhs.uk/live-well/exercise/balance-exercises/" target="_blank" rel="noopener noreferrer">NHS · Gleichgewicht und Step-ups</a></li><li><a href="https://www.who.int/europe/news-room/fact-sheets/item/physical-activity/" target="_blank" rel="noopener noreferrer">WHO · Bewegungsempfehlungen</a></li><li><a href="https://www.cdc.gov/physical-activity-basics/measuring/index.html" target="_blank" rel="noopener noreferrer">CDC · Belastung einschätzen</a></li><li><a href="https://www.nhs.uk/live-well/exercise/strength-and-resistance/body-blast-warm-up/" target="_blank" rel="noopener noreferrer">NHS · Aufwärmen</a></li><li><a href="https://www.oxfordhealth.nhs.uk/wp-content/uploads/sites/22/2023/10/Core-Strength.pdf" target="_blank" rel="noopener noreferrer">Oxford Health NHS · Rumpfübungen</a></li><li><a href="https://www.acefitness.org/resources/everyone/exercise-library/13/bent-knee-push-up/" target="_blank" rel="noopener noreferrer">ACE · Knie-Liegestütze</a></li><li><a href="https://www.acefitness.org/resources/everyone/exercise-library/249/prone-scapular-shoulder-stabilization-series-i-y-t-w-o-formation/" target="_blank" rel="noopener noreferrer">ACE · Schulterblattübungen</a></li><li><a href="https://www.southtees.nhs.uk/resources/functional-hip-strengthening-class/" target="_blank" rel="noopener noreferrer">NHS · Kniebeugen und Beckenheben</a></li><li><a href="https://www.acefitness.org/resources/everyone/exercise-library/14/bird-dog/" target="_blank" rel="noopener noreferrer">ACE · Bird Dog</a></li><li><a href="https://pubmed.ncbi.nlm.nih.gov/40713949/" target="_blank" rel="noopener noreferrer">Übersichtsarbeit · Schritte und Gesundheit (2025)</a></li></ul></section>'+
+ '<section class="panel"><h3>Levelaufstieg</h3><p class="panel-note">Level 1: 100 EP. Jedes nächste Level benötigt 10 % mehr (gerundet). Deine erreichten Level bleiben bei Schritt- und Quest-Abzügen geschützt.</p></section><section class="panel"><h3>Übungsgrundlagen</h3><p class="panel-note">Die Zusammenstellung orientiert sich an seriösen Bewegungsempfehlungen, ist aber kein individueller medizinischer Trainingsplan.</p><ul class="sources-list"><li><a href="https://www.nhs.uk/live-well/exercise/strength-exercises/" target="_blank" rel="noopener noreferrer">NHS · Kraftübungen für den Einstieg</a></li><li><a href="https://www.nhs.uk/live-well/exercise/balance-exercises/" target="_blank" rel="noopener noreferrer">NHS · Gleichgewicht und Step-ups</a></li><li><a href="https://www.who.int/europe/news-room/fact-sheets/item/physical-activity/" target="_blank" rel="noopener noreferrer">WHO · Bewegungsempfehlungen</a></li><li><a href="https://www.cdc.gov/physical-activity-basics/measuring/index.html" target="_blank" rel="noopener noreferrer">CDC · Belastung einschätzen</a></li><li><a href="https://www.nhs.uk/live-well/exercise/strength-and-resistance/body-blast-warm-up/" target="_blank" rel="noopener noreferrer">NHS · Aufwärmen</a></li><li><a href="https://www.oxfordhealth.nhs.uk/wp-content/uploads/sites/22/2023/10/Core-Strength.pdf" target="_blank" rel="noopener noreferrer">Oxford Health NHS · Rumpfübungen</a></li><li><a href="https://www.acefitness.org/resources/everyone/exercise-library/13/bent-knee-push-up/" target="_blank" rel="noopener noreferrer">ACE · Knie-Liegestütze</a></li><li><a href="https://www.acefitness.org/resources/everyone/exercise-library/249/prone-scapular-shoulder-stabilization-series-i-y-t-w-o-formation/" target="_blank" rel="noopener noreferrer">ACE · Schulterblattübungen</a></li><li><a href="https://www.southtees.nhs.uk/resources/functional-hip-strengthening-class/" target="_blank" rel="noopener noreferrer">NHS · Kniebeugen und Beckenheben</a></li><li><a href="https://www.acefitness.org/resources/everyone/exercise-library/14/bird-dog/" target="_blank" rel="noopener noreferrer">ACE · Bird Dog</a></li><li><a href="https://pubmed.ncbi.nlm.nih.gov/40713949/" target="_blank" rel="noopener noreferrer">Übersichtsarbeit · Schritte und Gesundheit (2025)</a></li></ul></section>'+
  '<section class="panel"><h3>Neustart</h3><p class="panel-note">Setzt deinen persönlichen Cloud-Spielstand auf den Anfang zurück. Andere Nutzer bleiben unberührt.</p><div style="margin-top:14px">'+button("Daten zurücksetzen","reset","danger")+'</div></section></div></div>'}
 function render(){settlePastSteps();const s=stats();$("#dateText").textContent=todayLabel();$("#sidebarRank").textContent="Level "+s.level+" · "+s.rank;$(".sidebar-bottom strong").textContent=state.profile.name;$(".player-avatar").textContent=state.profile.name.slice(0,1).toUpperCase()||"Q";document.querySelectorAll("nav button").forEach(b=>{b.classList.toggle("selected",b.dataset.page===page);if(b.dataset.page===page)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")});view.innerHTML=({quests:renderQuests,exercises:renderExercises,progress:renderProgress,steps:renderSteps,swim:renderSwim,food:renderFood,settings:renderSettings}[page]||renderQuests)();if(page==="progress")requestAnimationFrame(drawChart)}
 function navigate(p){if(!["quests","exercises","progress","steps","swim","food","settings"].includes(p))return;page=p;history.replaceState(null,"","#"+p);render();window.scrollTo({top:0,behavior:"instant"})}
@@ -389,7 +447,7 @@ function addSwim(day=dateKey(),editing=false){
 function addWeight(){dialog("Gewicht eintragen","Ein persönlicher Messwert, keine Aufgabe.",formWrap("weight-form",field("w-date","Datum",'<input id="w-date" name="date" type="date" max="'+dateKey()+'" required value="'+dateKey()+'">')+field("w-value","Gewicht (kg)",'<input id="w-value" name="value" type="number" min="20" max="500" step=".1" required value="'+weight()+'">')))}
 function addMeal(){dialog("Mahlzeit notieren","Notiere so viel oder so wenig du möchtest.",formWrap("meal-form",field("m-date","Datum",'<input id="m-date" name="date" type="date" max="'+dateKey()+'" value="'+dateKey()+'" required>')+field("m-kind","Mahlzeit",'<select id="m-kind" name="kind"><option>Frühstück</option><option>Mittagessen</option><option>Abendessen</option><option>Snack</option><option>Sonstiges</option></select>')+field("m-text","Was gab es?",'<textarea id="m-text" name="text" required maxlength="1000" placeholder="z. B. Brot, Käse und Obst"></textarea>')+field("m-note","Notiz (optional)",'<textarea id="m-note" name="note" maxlength="1000" placeholder="Wie hat es dir geschmeckt?"></textarea>')))}
 
-function adjust(q){if(!q||q.status!=="open")return;dialog("Quest anpassen",q.name+" · "+fmtAmount(q),formWrap("adjust-form",'<input type="hidden" name="id" value="'+q.id+'">'+field("q-amount","Neue Menge pro Satz",'<input id="q-amount" name="amount" type="number" min="1" max="'+q.amount+'" value="'+q.amount+'" required>')+(q.sets>1?field("q-sets","Sätze / Durchgänge",'<input id="q-sets" name="sets" type="number" min="1" max="'+q.sets+'" value="'+q.sets+'" required>'):'<input type="hidden" name="sets" value="1">')+'<p class="panel-note">Weniger ist okay. Die EP bleiben gleich.</p><div class="form-actions" style="justify-content:flex-start">'+(q.phase==="exercise"?button("Andere Übung","replace","sm",'type="button" data-id="'+q.id+'"'):"")+button("Heute aussetzen","skip","subtle sm",'type="button" data-id="'+q.id+'"')+'</div>',"Menge übernehmen"))}
+function adjust(q){if(!q||q.status!=="open")return;dialog("Quest anpassen",q.name+" · "+fmtAmount(q),formWrap("adjust-form",'<input type="hidden" name="id" value="'+q.id+'">'+field("q-amount","Neue Menge pro Satz",'<input id="q-amount" name="amount" type="number" min="1" max="'+q.amount+'" value="'+q.amount+'" required>')+(q.sets>1?field("q-sets","Sätze / Durchgänge",'<input id="q-sets" name="sets" type="number" min="1" max="'+q.sets+'" value="'+q.sets+'" required>'):'<input type="hidden" name="sets" value="1">')+'<p class="panel-note">Hier passt du das geplante Ziel vor dem Training an. Die tatsächliche Menge trägst du danach unter „Ergebnis eintragen“ ein.</p><div class="form-actions" style="justify-content:flex-start">'+(q.phase==="exercise"?button("Andere Übung","replace","sm",'type="button" data-id="'+q.id+'"'):"")+button("Heute aussetzen","skip","subtle sm",'type="button" data-id="'+q.id+'"')+'</div>',"Menge übernehmen"))}
 function confirmAction(title,message,action,id=""){dialog(title,message,'<div class="form-actions">'+button("Abbrechen","close","subtle")+button("Bestätigen",action,"danger",'data-id="'+id+'"')+'</div>')}
 
 function changeDay(rest){
@@ -422,13 +480,13 @@ switch(a){
  case "settle-today":{const e=state.steps[dateKey()];if(e&&!e.settled)confirmAction("Schritttag abschließen?","Dein Schrittstand wird einmalig gewertet ("+signed(stepDelta(e.count,e.goal,e.paused))+" EP vor Level-Schutz). Danach kannst du diesen Tag nicht erneut ändern.","confirm-steps",e.date);break}
  case "confirm-steps":{const e=state.steps[id];if(e&&settleStep(e)){const applied=stats().applied[id]??0;commit("Schritte abgeschlossen: "+signed(applied)+" EP.")}break}
  case "refresh-plan":refreshPlan();break;
- case "done":{q=daily().quests.find(x=>x.id===id);if(!q||q.status!=="open")break;const before=stats().level;q.status="done";q.completedAt=new Date().toISOString();q.curveVersion=3;const after=stats().level;commit(after>before?"Level "+after+" erreicht! ✦ +"+q.xp+" EP":"Quest geschafft! +"+q.xp+" EP");break}
- case "undo":q=daily().quests.find(x=>x.id===id);if(q&&q.status==="done"){q.status="open";delete q.completedAt;delete q.curveVersion;delete q.swimDate;commit("Quest wieder offen.")}break;
+ case "done":{q=daily().quests.find(x=>x.id===id);if(!q||q.status!=="open")break;if(actualQuest(q)){questResultDialog(q);break}const before=stats().level;q.status="done";q.completedAt=new Date().toISOString();q.curveVersion=3;const after=stats().level;commit(after>before?"Level "+after+" erreicht! ✦ +"+q.xp+" EP":"Quest geschafft! +"+q.xp+" EP");break}
+ case "undo":q=daily().quests.find(x=>x.id===id);if(q&&q.status==="done"){q.status="open";delete q.completedAt;delete q.curveVersion;delete q.swimDate;resetQuestScore(q);commit("Quest wieder offen.")}break;
  case "adjust":adjust(daily().quests.find(x=>x.id===id));break;
  case "skip":q=daily().quests.find(x=>x.id===id);if(q&&q.status==="open"){q.status="skipped";commit("Aufgabe heute ausgesetzt.")}break;
- case "restore":q=daily().quests.find(x=>x.id===id);if(q&&q.status==="skipped"){q.status="open";commit("Quest reaktiviert.")}break;
+ case "restore":q=daily().quests.find(x=>x.id===id);if(q&&q.status==="skipped"){q.status="open";resetQuestScore(q);commit("Quest reaktiviert.")}break;
 
- case "replace":{const d=daily();q=d.quests.find(x=>x.id===id);if(!q||q.status!=="open"||q.phase!=="exercise")break;const others=d.quests.filter(x=>x.id!==id);const excluded=[...others.map(x=>x.exerciseId),q.exerciseId];const replacement=exerciseQuest(q.focus,excluded,others.map(bucketFor));if(!replacement){toast("Keine weitere passende Übung verfügbar.");break}replacement.xp=q.xp;replacement.minutes=q.minutes;d.quests=d.quests.map(x=>x.id===id?replacement:x);commit("Neue Quest gezogen.");break}
+ case "replace":{const d=daily();q=d.quests.find(x=>x.id===id);if(!q||q.status!=="open"||q.phase!=="exercise")break;const others=d.quests.filter(x=>x.id!==id);const excluded=[...others.map(x=>x.exerciseId),q.exerciseId];const replacement=exerciseQuest(q.focus,excluded,others.map(bucketFor));if(!replacement){toast("Keine weitere passende Übung verfügbar.");break}replacement.xp=QUEST_BASE_XP;replacement.minutes=q.minutes;d.quests=d.quests.map(x=>x.id===id?replacement:x);commit("Neue Quest gezogen.");break}
  case "rest":changeDay(true);break;case "training":changeDay(false);break;
  case "filter":filter=id;render();break;
  case "new-exercise":editExercise();break;case "edit-exercise":editExercise(id);break;
@@ -447,7 +505,14 @@ switch(a){
  case "confirm-reset":window.QF_REMOTE.initialProfile={name:state.profile.name,start:state.profile.start,target:state.profile.target};state=fresh();commit("QuestFit zurückgesetzt.");break;
 }});
 document.addEventListener("submit",ev=>{
- const f=ev.target;if(!["settings-form","exercise-form","weight-form","meal-form","adjust-form","steps-form","swim-form"].includes(f.id))return;ev.preventDefault();const d=Object.fromEntries(new FormData(f));
+ const f=ev.target;if(!["settings-form","exercise-form","weight-form","meal-form","adjust-form","steps-form","swim-form","quest-result-form"].includes(f.id))return;ev.preventDefault();const d=Object.fromEntries(new FormData(f));
+ if(f.id==="quest-result-form"){
+   const q=currentQuest(d.id),actual=Number(d.actual),before=stats().level;
+   if(!d.actual?.trim()||!recordQuestResult(q,actual)){toast("Bitte eine gültige Anzahl eintragen.");return}
+   const after=stats(),applied=after.questApplied[q.id]??q.xp;
+   commit(after.level>before?"Level "+after.level+" erreicht! ✦ "+signed(applied)+" EP":"Ergebnis gespeichert: "+signed(applied)+" EP"+(applied!==q.xp?" (Level-Schutz)":""));
+   return;
+ }
  if(f.id==="settings-form"){state.profile={name:d.name.trim()||"Spieler",start:Number(d.start),target:Number(d.target),workoutMinutes:Number(d.duration),difficulty:d.difficulty,stepGoal:Number(d.stepGoal)};commit("Einstellungen gespeichert. Neue Quests nutzen deine Auswahl.")}
  if(f.id==="exercise-form"){const e={id:d.id||uid(),name:d.name.trim(),group:["upper","lower"].includes(d.focus)?"strength":d.focus,focus:d.focus,difficulty:d.difficulty,amount:Number(d.amount),unit:d.unit,sets:Number(d.sets),minutes:Number(d.minutes),note:d.note.trim(),details:d.details.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),enabled:d.enabled==="on"};if(!e.name)return;const i=state.exercises.findIndex(x=>x.id===e.id);if(i>=0)state.exercises[i]=e;else state.exercises.push(e);commit("Übung gespeichert.")}
  if(f.id==="weight-form"){const entry={id:uid(),date:d.date,value:Number(d.value)};const existing=state.weights.find(w=>w.date===d.date);if(existing)Object.assign(existing,{value:entry.value});else state.weights.push(entry);commit("Gewicht eingetragen.")}
@@ -488,12 +553,22 @@ const unitValid=u=>["Wdh.","Min.","Sek.","Schritte"].includes(u);
 function validBackup(s){
  return !!(s&&s.version===3&&s.profile&&typeof s.profile.name==="string"&&num(s.profile.start,20,500)&&num(s.profile.target,20,500)&&[30,35,40,45].includes(s.profile.workoutMinutes)&&num(s.profile.stepGoal,500,20000)&&["leicht","normal"].includes(s.profile.difficulty)
  &&Array.isArray(s.exercises)&&s.exercises.every(e=>idValid(e.id)&&typeof e.name==="string"&&Object.hasOwn(groups,e.group)&&focusValid(e.focus)&&num(e.amount,1,1000)&&unitValid(e.unit)&&num(e.sets,1,10)&&num(e.minutes,1,60)&&["leicht","normal"].includes(e.difficulty)&&typeof e.enabled==="boolean"&&typeof e.note==="string"&&Array.isArray(e.details)&&e.details.every(x=>typeof x==="string"))
- &&s.days&&typeof s.days==="object"&&!Array.isArray(s.days)&&Object.entries(s.days).every(([day,d])=>dateValid(day)&&d.date===day&&typeof d.rest==="boolean"&&Object.hasOwn(kindNames,d.kind)&&Array.isArray(d.quests)&&d.quests.every(q=>idValid(q.id)&&typeof q.name==="string"&&Object.hasOwn(groups,q.group)&&focusValid(q.focus)&&num(q.amount,1,1000)&&unitValid(q.unit)&&num(q.sets,1,10)&&num(q.minutes,1,120)&&[10,15,20].includes(q.xp)&&["open","done","skipped"].includes(q.status)&&["exercise","warmup","cooldown"].includes(q.phase)&&(q.note==null||typeof q.note==="string")&&Array.isArray(q.details)&&q.details.every(x=>typeof x==="string")&&(q.completedAt==null||typeof q.completedAt==="string")))
+ &&s.days&&typeof s.days==="object"&&!Array.isArray(s.days)&&Object.entries(s.days).every(([day,d])=>dateValid(day)&&d.date===day&&typeof d.rest==="boolean"&&Object.hasOwn(kindNames,d.kind)&&Array.isArray(d.quests)&&d.quests.every(q=>idValid(q.id)&&typeof q.name==="string"&&Object.hasOwn(groups,q.group)&&focusValid(q.focus)&&num(q.amount,1,1000)&&unitValid(q.unit)&&num(q.sets,1,10)&&num(q.minutes,1,120)&&validQuestScore(q)&&["open","done","skipped"].includes(q.status)&&["exercise","warmup","cooldown"].includes(q.phase)&&(q.note==null||typeof q.note==="string")&&Array.isArray(q.details)&&q.details.every(x=>typeof x==="string")&&(q.completedAt==null||typeof q.completedAt==="string")))
  &&Array.isArray(s.weights)&&s.weights.every(w=>idValid(w.id)&&dateValid(w.date)&&num(w.value,20,500))
  &&Array.isArray(s.meals)&&s.meals.every(m=>idValid(m.id)&&dateValid(m.date)&&typeof m.kind==="string"&&typeof m.text==="string"&&typeof m.note==="string")
  &&s.steps&&typeof s.steps==="object"&&!Array.isArray(s.steps)&&Object.entries(s.steps).every(([day,e])=>dateValid(day)&&e.date===day&&Number.isInteger(e.count)&&num(e.count,0,200000)&&num(e.goal,500,20000)&&typeof e.paused==="boolean"&&typeof e.settled==="boolean"&&(!e.settled||(typeof e.settledAt==="string"&&Number.isFinite(Date.parse(e.settledAt))&&e.delta===(e.ruleVersion===2?legacyStepDelta(e.count,e.goal,e.paused):stepDelta(e.count,e.goal,e.paused)))))
  &&s.swims&&typeof s.swims==="object"&&!Array.isArray(s.swims)&&Object.entries(s.swims).every(([day,a])=>dateValid(day)&&a.date===day&&num(a.minutes,1,300)&&typeof a.note==="string"&&[0,25].includes(a.xp)&&typeof a.recordedAt==="string"&&Number.isFinite(Date.parse(a.recordedAt))&&(a.replacedQuestId==null||idValid(a.replacedQuestId))));
 }
+document.addEventListener("input",ev=>{
+ if(ev.target.id!=="quest-actual")return;
+ const value=Number(ev.target.value),q=currentQuest(ev.target.form?.querySelector('[name="id"]')?.value);
+ const preview=$("#quest-xp-preview");
+ if(!preview)return;
+ const valid=q&&ev.target.value.trim()!==""&&Number.isInteger(value)&&value>=0&&value<=QUEST_ACTUAL_LIMIT;
+ preview.textContent=valid?questAwardText(q,value):"Bitte gültige Anzahl eingeben";
+ preview.classList.toggle("penalty",!!valid&&questReward(value,questGoal(q))<0);
+ preview.classList.toggle("xp",!valid||questReward(value,questGoal(q))>=0);
+});
 document.addEventListener("change",async ev=>{if(ev.target.id==="sw-date"){const row=$("#sw-replace-row");if(row){const today=ev.target.value===dateKey()&&daily().quests.some(q=>q.status==="open"&&q.focus==="cardio");row.hidden=!today;row.querySelector("input").checked=!!today}return}if(ev.target.id==="s-date") {const e=state.steps[ev.target.value];$("#s-count").value=e?.count??"";$("#s-pause").checked=!!e?.paused;if(e?.settled)toast("Dieser Tag ist bereits abgeschlossen.");return}if(ev.target.id!=="import-file")return;const file=ev.target.files[0];if(!file)return;try{if(file.size>8000000)throw Error();const imported=upgrade(JSON.parse(await file.text()));if(!validBackup(imported))throw Error();if(window.confirm("Dein aktueller Spielstand wird durch das Backup ersetzt. Fortfahren?")){state=imported;commit("Backup importiert.")}}catch{toast("Diese Datei ist kein gültiges QuestFit-Backup.")}finally{ev.target.value=""}});
 window.addEventListener("resize",()=>{if(page==="progress")drawChart()});
 window.addEventListener("hashchange",()=>navigate(location.hash.slice(1)));
