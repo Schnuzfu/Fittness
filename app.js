@@ -172,7 +172,139 @@ function classicLibraryMigration(s){
  s.questStyle=CLASSIC_STYLE;
  return s;
 }
-const fresh=()=>{const p=window.QF_REMOTE.initialProfile;return {version:3,questStyle:CLASSIC_STYLE,profile:{name:p.name,start:p.start,target:p.target,workoutMinutes:40,difficulty:"normal",stepGoal:8000},exercises:classicDefaults.map(e=>({...e})),days:{},weights:[{id:uid(),date:dateKey(),value:p.start}],meals:[],steps:{},swims:{}}};
+// Nutrition lives alongside the existing v3 save, independent of exercise XP.
+const nutritionDefaults=()=>({vegetarian:false,maxMinutes:0,portions:1,portionFactor:1,exclude:"",budget:0});
+const FOOD=window.QUESTFIT_RECIPES;
+const foodKinds=["breakfast","lunch","dinner"],foodLabels={breakfast:"Frühstück",lunch:"Mittagessen",dinner:"Abendessen"},foodCategories={veg:"Vegetarisch",fish:"Fisch",meat:"Fleisch"},dayNames=["Montag","Dienstag","Mittwoch","Donnerstag","Freitag","Samstag","Sonntag"];
+const foodById=new Map(FOOD.recipes.map(r=>[r.id,r]));
+let nutritionView="plan",nutritionWeekOffset=0;
+function addDates(day,amount){const d=new Date(day+"T12:00:00Z");d.setUTCDate(d.getUTCDate()+amount);return d.toISOString().slice(0,10)}
+function foodWeek(){return addDates(weekKey(),nutritionWeekOffset*7)}
+function foodPrevWeek(week=foodWeek()){return [...Object.keys(state.mealPlans),weekKey()].filter(w=>w<week).sort().at(-1)}
+function foodNextWeek(week=foodWeek()){return [...Object.keys(state.mealPlans),weekKey(),addDates(weekKey(),7)].filter(w=>w>week&&w<=addDates(weekKey(),7)).sort()[0]}
+function selectFoodWeek(week){if(!week)return false;nutritionWeekOffset=Math.round((Date.parse(week)-Date.parse(weekKey()))/604800000);return true}
+function foodShortDate(day){return new Intl.DateTimeFormat("de-DE",{day:"2-digit",month:"2-digit",timeZone:"Europe/Berlin"}).format(new Date(day+"T12:00:00Z"))}
+function foodRandom(key){let seed=2166136261;for(const c of key){seed=Math.imul(seed^c.charCodeAt(0),16777619)}return ()=>{seed=(seed+0x6D2B79F5)|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return ((t^t>>>14)>>>0)/4294967296}}
+function foodShuffled(list,rng){const result=[...list];for(let i=result.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[result[i],result[j]]=[result[j],result[i]]}return result}
+function foodEligible(r,prefs){
+ const excluded=prefs.exclude.toLocaleLowerCase("de-DE").split(",").map(v=>v.trim()).filter(Boolean);
+ return (!prefs.vegetarian||r.category==="veg")&&(!prefs.maxMinutes||r.minutes<=prefs.maxMinutes)&&!excluded.some(v=>r.ingredients.some(([id])=>FOOD.ingredients[id].name.toLocaleLowerCase("de-DE").includes(v)));
+}
+function foodTotals(r,factor=1){
+ const n={kcal:0,protein:0,fiber:0,cost:0};
+ for(const [id,g] of r.ingredients){const x=FOOD.ingredients[id];n.kcal+=x.kcal*g*factor/100;n.protein+=x.protein*g*factor/100;n.fiber+=x.fiber*g*factor/100;n.cost+=x.cost*g*factor/1000}
+ return n;
+}
+function makeFoodWeek(week,prefs=state.nutritionPrefs,variation=""){
+ const rng=foodRandom(week+"|"+state.profile.name+"|"+variation),prev=state.mealPlans[addDates(week,-7)],recent=new Set(prev?.slots.flat()||[]),used=new Set(),usedIngredients=new Map(),slots=Array.from({length:7},()=>[]);
+ const target={breakfast:["veg","veg","veg","veg","veg","veg","fish"],lunch:["veg","veg","veg","veg","fish","meat","fish"],dinner:["veg","veg","veg","veg","fish","meat","meat"]};
+ for(const kind of foodKinds){
+  const valid=FOOD.recipes.filter(r=>r.meal===kind&&foodEligible(r,prefs));
+  const types=foodShuffled(prefs.vegetarian?Array(7).fill("veg"):target[kind],rng);
+  for(let i=0;i<7;i++){
+   let candidates=valid.filter(r=>!used.has(r.id));
+   const newOnes=candidates.filter(r=>!recent.has(r.id));if(newOnes.length)candidates=newOnes;
+   const matching=candidates.filter(r=>r.category===types[i]);if(matching.length)candidates=matching;
+   const scored=candidates.map(r=>({r,score:rng()*4+r.ingredients.reduce((a,[id])=>a+Math.min(2,usedIngredients.get(id)||0)*.10,0)})).sort((a,b)=>b.score-a.score);
+   const pick=scored[0]?.r;
+   slots[i].push(pick?.id||null);
+   if(pick){used.add(pick.id);for(const [id] of pick.ingredients)usedIngredients.set(id,(usedIngredients.get(id)||0)+1)}
+  }
+ }
+ return {slots,checked:[],portions:prefs.portions,portionFactor:prefs.portionFactor,budget:prefs.budget};
+}
+function ensureFoodWeek(week=foodWeek()){
+ if(!Object.hasOwn(state.mealPlans,week)){state.mealPlans[week]=makeFoodWeek(week);save()}
+ return state.mealPlans[week];
+}
+function foodSlot(id){
+ const match=/^(\d{4}-\d{2}-\d{2}):(\d):([0-2])$/.exec(id||"");if(!match)return null;
+ const [,week,d,m]=match,plan=state.mealPlans[week];if(!plan||+d>6)return null;
+ return {week,d:+d,m:+m,plan,r:foodById.get(plan.slots[+d][+m])};
+}
+function foodShop(plan){
+ const map=new Map();
+ for(const id of plan.slots.flat()){const r=foodById.get(id);if(!r)continue;for(const [key,g] of r.ingredients)map.set(key,(map.get(key)||0)+g*plan.portions*plan.portionFactor)}
+ return [...map.entries()].map(([key,g])=>({key,g,...FOOD.ingredients[key]})).sort((a,b)=>a.group.localeCompare(b.group,"de")||a.name.localeCompare(b.name,"de"));
+}
+function foodAmount(key,g){
+ if(key==="egg")return fmt(Math.round(g/55*10)/10)+" Eier (ca. "+fmt(Math.round(g))+" g)";
+ if(g>=1000)return fmt(Math.round(g/10)/100)+" kg";
+ return fmt(Math.round(g))+" g";
+}
+function foodPrice(n){return "ca. "+Math.round(n)+" €"}
+function foodCard(week,plan,i,j){
+ const id=plan.slots[i][j],r=foodById.get(id),slot=week+":"+i+":"+j,kind=foodKinds[j];
+ return '<div class="food-slot"><span class="food-mobile-label">'+foodLabels[kind]+' · '+(j===2?"warm":"kalt")+'</span>'+
+ (r?'<button class="food-recipe" type="button" data-action="food-recipe" data-id="'+slot+'"><span class="food-recipe-title">'+esc(r.name)+'</span><span class="food-recipe-meta">'+r.minutes+' Min. · '+foodCategories[r.category]+' <span aria-hidden="true">›</span></span></button>':'<div class="food-recipe missing">Kein passendes Rezept</div>')+
+ button(r?"⇄ Tauschen":"+ Rezept auswählen","food-swap","subtle sm",'data-id="'+slot+'" aria-label="'+foodLabels[kind]+' '+dayNames[i]+' tauschen"')+'</div>';
+}
+function renderFood(){
+ const tabs='<div class="food-tabs">'+button("Wochenplan","food-tab",nutritionView==="plan"?"primary":"subtle",'data-id="plan" aria-pressed="'+(nutritionView==="plan")+'"')+button("Tagebuch","food-tab",nutritionView==="diary"?"primary":"subtle",'data-id="diary" aria-pressed="'+(nutritionView==="diary")+'"')+'</div>';
+ if(nutritionView==="diary")return tabs+renderFoodDiary();
+ const week=foodWeek(),plan=ensureFoodWeek(week);
+ const prevAllowed=!!foodPrevWeek(week),nextAllowed=!!foodNextWeek(week);
+ const cost=foodShop(plan).reduce((s,x)=>s+x.cost*x.g/1000,0),filled=plan.slots.flat().filter(id=>foodById.has(id)).length;
+ const period=foodShortDate(week)+" – "+dateLabel(addDates(week,6));
+ return heading("Ernährung","Dein abwechslungsreicher Wochenplan. Jeden Montag beginnt eine neue Woche.")+tabs+
+ '<section class="panel food-overview"><div class="food-weekbar"><div class="food-week-select">'+button("‹","food-week","sm",'data-id="-1" aria-label="Vorherige Woche" '+(prevAllowed?"":"disabled"))+'<div><span class="eyebrow">'+(nutritionWeekOffset===0?"Aktuelle Woche":nutritionWeekOffset===1?"Nächste Woche":"Vergangene Woche")+'</span><h2>'+esc(period)+'</h2></div>'+button("›","food-week","sm",'data-id="1" aria-label="Nächste Woche" '+(nextAllowed?"":"disabled"))+'</div><div class="food-actions">'+button("Einkaufsliste","food-shopping","primary")+button("Optionen","food-prefs","sm")+'</div></div>'+
+ '<div class="food-summary"><span><strong>'+filled+'/21</strong> Gerichte</span><span><strong>'+plan.portions+'</strong> '+(plan.portions===1?"Person":"Personen")+'</span><span><strong>'+fmt(plan.portionFactor)+'×</strong> Rezeptportion</span><span><strong>'+foodPrice(cost)+'</strong> Zutatenwert'+(plan.budget?' / '+fmt(plan.budget)+' € Budget':'')+'</span></div>'+
+ '<div class="food-grid"><div class="food-grid-header"><span>Tag</span><span>Frühstück <small>kalt</small></span><span>Mittagessen <small>kalt</small></span><span>Abendessen <small>warm</small></span></div>'+
+ plan.slots.map((_,i)=>'<div class="food-day '+(addDates(week,i)===dateKey()?"is-today":"")+'"><div class="food-day-label"><strong>'+dayNames[i]+'</strong><small>'+foodShortDate(addDates(week,i))+(addDates(week,i)===dateKey()?" · Heute":"")+'</small></div>'+foodKinds.map((_,j)=>foodCard(week,plan,i,j)).join("")+'</div>').join("")+'</div>'+
+ '<div class="food-foot"><p class="panel-note">Klicke auf ein Gericht für Zutaten, Nährwertschätzungen und Zubereitung. Frühstück und Mittagessen werden kalt gegessen; manche Gerichte werden dafür vorgekocht. Zutatenpreise sind grobe Planungswerte (verwendete Mengen, keine Packungspreise).</p>'+button("Woche neu planen","food-regenerate-prompt","subtle sm")+'</div></section>'+
+ '<p class="panel-note food-note">Der Plan ist eine flexible Idee für ausgewogene Mahlzeiten, kein vorgeschriebenes Kalorienziel. Passe die Portionen deinem Hunger und deiner Aktivität an; bei Bedarf sind zusätzliche Snacks und Beilagen völlig in Ordnung. Essen und Gewicht verändern deine EP nicht.</p>';
+}
+function showFoodRecipe(id){
+ const s=foodSlot(id);if(!s?.r){toast("Dieses Rezept ist nicht verfügbar.");return}
+ const {r,plan,d,m,week}=s,totals=foodTotals(r,plan.portionFactor),factor=plan.portions*plan.portionFactor;
+ const lines=r.ingredients.map(([key,g])=>'<li><span>'+esc(FOOD.ingredients[key].name)+'</span><strong>'+esc(foodAmount(key,g*factor))+'</strong></li>').join("");
+ dialog(r.name,dayNames[d]+" · "+foodLabels[foodKinds[m]]+" · "+(m===2?"warm":"kalt")+" · "+r.minutes+" Min. (ggf. zusätzliche Kühlzeit)",'<div class="food-facts"><span><strong>~'+Math.round(totals.kcal/10)*10+'</strong> kcal</span><span><strong>~'+Math.round(totals.protein)+'</strong> g Protein</span><span><strong>~'+Math.round(totals.fiber)+'</strong> g Ballaststoffe</span></div><p class="panel-note">Nährwerte pro Person bei '+fmt(plan.portionFactor)+'× Rezeptportion · grob geschätzt</p><h3>Zutaten für '+plan.portions+' '+(plan.portions===1?"Person":"Personen")+'</h3><ul class="food-ingredients">'+lines+'</ul><p class="panel-note">Salz, Pfeffer und Gewürze nach Geschmack; Wasser zum Kochen nach Bedarf. '+foodPrice(totals.cost*plan.portions)+' Zutatenwert für diese Mengen.</p><h3>Zubereitung</h3><ol class="food-instructions">'+r.steps.map(t=>'<li>'+esc(t.trim())+'</li>').join("")+'</ol>'+(m!==2?'<p class="panel-note">Vorgekochte Zutaten rasch abkühlen und gekühlt aufbewahren bzw. transportieren. TK-Beeren nach Packungsangabe zubereiten und abkühlen lassen.</p>':'')+'<div class="form-actions">'+button("Tauschen","food-swap","sm",'data-id="'+id+'"')+button("Schließen","close","primary")+'</div>');
+}
+function showFoodSwap(id){
+ const s=foodSlot(id);if(!s)return;
+ const used=new Set(s.plan.slots.flat()),kind=foodKinds[s.m];
+ const candidates=FOOD.recipes.filter(r=>r.meal===kind&&!used.has(r.id)&&foodEligible(r,state.nutritionPrefs)).sort((a,b)=>a.name.localeCompare(b.name,"de"));
+ if(modal.open)modal.close();
+ dialog("Gericht tauschen",dayNames[s.d]+" · "+foodLabels[kind],(candidates.length?'<div class="food-swap-list">'+candidates.map(r=>'<button class="food-swap-option" type="button" data-action="food-swap-confirm" data-id="'+id+':'+r.id+'"><strong>'+esc(r.name)+'</strong><small>'+r.minutes+' Min. · '+foodCategories[r.category]+'</small></button>').join("")+'</div>':'<p class="panel-note">Keine weiteren passenden Gerichte. Lockere bei Bedarf die Rezeptfilter unter Optionen.</p>')+'<div class="form-actions">'+button("Abbrechen","close","subtle")+'</div>');
+}
+function replaceFoodSlot(id){
+ const parts=(id||"").split(":"),recipe=foodById.get(parts.pop()),s=foodSlot(parts.join(":"));if(!s||!recipe||recipe.meal!==foodKinds[s.m]||s.plan.slots.flat().includes(recipe.id)||!foodEligible(recipe,state.nutritionPrefs))return false;
+ s.plan.slots[s.d][s.m]=recipe.id;s.plan.checked=[];commit("Gericht ausgetauscht. Einkaufsliste aktualisiert.");return true;
+}
+function showFoodShopping(){
+ const week=foodWeek(),plan=ensureFoodWeek(week),items=foodShop(plan);
+ const groups=[...new Set(items.map(x=>x.group))];
+ dialog("Einkaufsliste",foodShortDate(week)+" – "+foodShortDate(addDates(week,6))+" · "+plan.portions+" "+(plan.portions===1?"Person":"Personen"),'<div class="food-shopping-summary"><strong>'+items.length+' Zutaten</strong><span>'+foodPrice(items.reduce((s,x)=>s+x.cost*x.g/1000,0))+' Zutatenwert</span></div><p class="panel-note">Zusammengefasste Mengen für alle geplanten Mahlzeiten. Prüfe deinen Vorrat und kaufe bei Bedarf Packungsgrößen. Änderungen am Plan setzen Häkchen zurück.</p><div class="food-shopping">'+groups.map(group=>'<h3>'+esc(group)+'</h3><div>'+items.filter(x=>x.group===group).map(x=>'<label class="food-shop-row"><input type="checkbox" data-shop-key="'+x.key+'" data-shop-week="'+week+'" '+(plan.checked.includes(x.key)?"checked":"")+'><span>'+esc(x.name)+'</span><strong>'+esc(foodAmount(x.key,x.g))+'</strong></label>').join("")+'</div>').join("")+'</div><div class="form-actions">'+button("Liste kopieren","food-copy","sm",'data-id="'+week+'"')+button("Schließen","close","primary")+'</div>');
+}
+async function copyFoodShopping(week){
+ const plan=state.mealPlans[week];if(!plan)return;
+ const value="Einkaufsliste "+foodShortDate(week)+" – "+foodShortDate(addDates(week,6))+"\n"+foodShop(plan).map(x=>(plan.checked.includes(x.key)?"✓ ":"□ ")+x.name+" – "+foodAmount(x.key,x.g)).join("\n");
+ try{await navigator.clipboard.writeText(value);toast("Einkaufsliste kopiert.")}catch{if(modal.open)modal.close();dialog("Einkaufsliste kopieren","Markiere und kopiere den Text manuell.",'<textarea class="food-copy-text" readonly rows="12">'+esc(value)+'</textarea><div class="form-actions">'+button("Schließen","close","primary")+'</div>')}
+}
+function showFoodPrefs(){
+ const p=state.nutritionPrefs;
+ const select=(name,values,current,labels)=>'<select id="nf-'+name+'" name="'+name+'">'+values.map((v,i)=>'<option value="'+v+'" '+(v===current?"selected":"")+'>'+labels[i]+'</option>').join("")+'</select>';
+ dialog("Ernährungsoptionen","Einstellungen für neue Wochen und Rezeptvorschläge. Die angezeigte Woche kannst du danach auf Wunsch neu planen.",formWrap("nutrition-form",
+ '<label class="check"><input name="vegetarian" type="checkbox" '+(p.vegetarian?"checked":"")+'> Nur vegetarische Gerichte</label>'+
+ field("nf-maxMinutes","Maximale Zubereitungszeit",select("maxMinutes",[0,15,20,30,40,50],p.maxMinutes,["Egal","15 Minuten","20 Minuten","30 Minuten","40 Minuten","50 Minuten"]))+
+ '<p class="panel-note">Bei engen Filtern kann ein Platz frei bleiben. Abkühl- und Quellzeit können zusätzlich anfallen.</p>'+
+ field("nf-portions","Für wie viele Personen?",select("portions",[1,2,3,4,5,6],p.portions,["1 Person","2 Personen","3 Personen","4 Personen","5 Personen","6 Personen"]))+
+ field("nf-portionFactor","Portionsgröße pro Person",select("portionFactor",[1,1.25,1.5,1.75,2],p.portionFactor,["1× Basisportion","1,25×","1,5×","1,75×","2×"]))+
+ field("nf-exclude","Zutaten ausschließen (optional)",'<input id="nf-exclude" name="exclude" maxlength="200" value="'+esc(p.exclude)+'" placeholder="z. B. Champignons, Paprika">')+
+ '<p class="panel-note">Kommagetrennte Wörter werden in Zutatennamen gesucht. Keine Garantie für Allergene oder Spuren; Produktetiketten prüfen.</p>'+
+ field("nf-budget","Ungefähres Wochenbudget (€; 0 = egal)",'<input id="nf-budget" name="budget" type="number" step="1" min="0" max="2000" value="'+p.budget+'">')+
+ '<p class="panel-note">Das Budget wird nur zum Vergleich angezeigt, nicht als strikter Filter. Portionsgrößen sind anpassbar; iss bei Hunger zusätzlich.</p>'));
+}
+function nutritionValid(s){
+ if(s.nutritionPrefs!=null){const p=s.nutritionPrefs;if(typeof p!=="object"||typeof p.vegetarian!=="boolean"||![0,15,20,30,40,50].includes(p.maxMinutes)||!Number.isInteger(p.portions)||!num(p.portions,1,6)||![1,1.25,1.5,1.75,2].includes(p.portionFactor)||typeof p.exclude!=="string"||p.exclude.length>200||!num(p.budget,0,2000))return false}
+ if(s.mealPlans!=null){if(typeof s.mealPlans!=="object"||Array.isArray(s.mealPlans))return false;
+ for(const [week,p] of Object.entries(s.mealPlans)){
+  if(!dateValid(week)||weekKey(week)!==week||!p||!Array.isArray(p.slots)||p.slots.length!==7||!p.slots.every(row=>Array.isArray(row)&&row.length===3&&row.every(id=>id===null||idValid(id)))||!Array.isArray(p.checked)||!p.checked.every(id=>idValid(id))||!Number.isInteger(p.portions)||!num(p.portions,1,6)||![1,1.25,1.5,1.75,2].includes(p.portionFactor)||!num(p.budget,0,2000))return false;
+ }}
+ return true;
+}
+
+const fresh=()=>{const p=window.QF_REMOTE.initialProfile;return {version:3,questStyle:CLASSIC_STYLE,profile:{name:p.name,start:p.start,target:p.target,workoutMinutes:40,difficulty:"normal",stepGoal:8000},exercises:classicDefaults.map(e=>({...e})),days:{},weights:[{id:uid(),date:dateKey(),value:p.start}],meals:[],steps:{},swims:{},mealPlans:{},nutritionPrefs:nutritionDefaults()}};
 const defaultFocus=e=>e.group==="strength"?"upper":e.group;
 function upgrade(s){
  if(!s||typeof s!=="object")return s;
@@ -224,7 +356,8 @@ function upgrade(s){
   for(const e of Object.values(s.steps||{}))if(e.settled)e.ruleVersion=2;
   s.swims={};s.version=3;
  }
- return s.version===3?classicLibraryMigration(s):s;
+ if(s.version===3){if(s.mealPlans==null)s.mealPlans={};if(s.nutritionPrefs==null)s.nutritionPrefs=nutritionDefaults();return classicLibraryMigration(s)}
+ return s;
 }
 function load(){
  try{const source=window.QF_REMOTE.candidate??window.QF_REMOTE.state;return source?upgrade(JSON.parse(JSON.stringify(source))):fresh()}catch{return null}
@@ -465,7 +598,7 @@ function renderSteps(){
 }
 function renderProgress(){const s=stats();const weights=[...state.weights].sort((a,b)=>b.date.localeCompare(a.date));const days=Object.values(state.days).filter(d=>d.quests.some(q=>q.status==="done")).sort((a,b)=>b.date.localeCompare(a.date));const achievements=[["✦","Erster Schritt","1 Quest erledigt",s.done>=1],["◆","Questjäger","10 Quests erledigt",s.done>=10],["↗","Dranbleiber","7 aktive Tage",s.active>=7],["★","Aufgestiegen","Level 5 erreicht",s.level>=5]];return heading("Dein Fortschritt","Schau zurück, wie weit du schon gekommen bist.",button("+ Gewicht eintragen","add-weight","primary"))+
  '<div class="metrics">'+metric("✦",s.xp,"EP-Spielstand")+metric("◈",s.level,"Aktuelles Level","purple")+metric("↗",s.active,"Aktive Tage","amber")+'</div><div class="two-col"><div class="stack"><section class="panel"><div class="section-title"><h2>Gewichtsverlauf</h2><span class="pill">'+fmt(weight())+' kg</span></div><div class="chart-wrap"><canvas id="weightChart" role="img" aria-label="Gewichtsverlauf; genaue Werte stehen in der Tabelle darunter"></canvas></div><div class="chart-legend"><span>Gewicht</span><span>Zielgewicht</span></div></section><section class="panel"><h3>Gewichtstagebuch</h3>'+(weights.length?'<table class="history-table"><thead><tr><th>Datum</th><th>Gewicht</th><th>Aktion</th></tr></thead><tbody>'+weights.map(w=>'<tr><td>'+dateLabel(w.date)+'</td><td>'+fmt(w.value)+' kg</td><td>'+button("×","delete-weight","subtle sm",'data-id="'+w.id+'" aria-label="Eintrag löschen"')+'</td></tr>').join("")+'</tbody></table>':'<div class="empty">Noch keine Einträge.</div>')+'</section></div><div class="stack"><section class="panel"><h3>Erfolge</h3><div class="badge-grid">'+achievements.map(([i,n,t,a])=>'<div class="achievement '+(a?"":"locked")+'"><span>'+i+'</span><strong>'+n+'</strong><small>'+t+(a?" · Erreicht":"")+'</small></div>').join("")+'</div></section><section class="panel"><h3>Quest-Chronik</h3>'+(days.length?days.slice(0,30).map(d=>{const qs=d.quests.filter(q=>q.status==="done");return '<div class="day-log"><div><strong>'+dateLabel(d.date)+'</strong><small>'+qs.map(q=>esc(q.name)+" ("+esc(actualQuest(q)&&Number.isInteger(q.actualTotal)?resultAmount(q):fmtAmount(q))+")").join(", ")+'</small></div><span class="'+(qs.reduce((a,q)=>a+(s.questApplied[q.id]??q.xp),0)<0?"penalty":"xp")+'">'+signed(qs.reduce((a,q)=>a+(s.questApplied[q.id]??q.xp),0))+' EP</span></div>'}).join(""):'<div class="empty">Deine erledigten Quests erscheinen hier.</div>')+'</section></div></div>'}
-function renderFood(){const meals=[...state.meals].sort((a,b)=>b.date.localeCompare(a.date)||b.created-a.created),todays=meals.filter(m=>m.date===dateKey());return heading("Ernährung","Ein unkompliziertes Essenstagebuch ohne Bewertung oder Pflichtziele.",button("+ Mahlzeit","add-meal","primary"))+
+function renderFoodDiary(){const meals=[...state.meals].sort((a,b)=>b.date.localeCompare(a.date)||b.created-a.created),todays=meals.filter(m=>m.date===dateKey());return heading("Ernährung","Ein unkompliziertes Essenstagebuch ohne Bewertung oder Pflichtziele.",button("+ Mahlzeit","add-meal","primary"))+
  '<div class="two-col"><section class="panel"><h2>Heute</h2>'+(todays.length?todays.map(mealRow).join(""):'<div class="empty">Noch keine Mahlzeiten notiert.<br>Was gab es heute?</div>')+'<div style="margin-top:16px">'+button("+ Mahlzeit notieren","add-meal","wide")+'</div></section><section class="panel"><h2>Letzte Einträge</h2>'+(meals.length?meals.slice(0,40).map(mealRow).join(""):'<div class="empty">Hier entsteht dein persönliches Tagebuch.</div>')+'</section></div><p class="panel-note">Du kannst ganz frei notieren, was du gegessen hast und wie du dich dabei gefühlt hast. Essen oder dein Gewicht beeinflussen weder EP noch Level.</p>'}
 function mealRow(m){return '<div class="list-row"><div><strong>'+esc(m.kind)+' · '+dateLabel(m.date)+'</strong><small class="meal-name">'+esc(m.text)+'</small>'+(m.note?'<small class="meal-name">'+esc(m.note)+'</small>':'')+'</div>'+button("×","delete-meal","subtle sm",'data-id="'+m.id+'" aria-label="Mahlzeit löschen"')+'</div>'}
 
@@ -555,19 +688,34 @@ switch(a){
  case "add-weight":addWeight();break;
  case "delete-weight":confirmAction("Gewichtseintrag löschen?","Der ausgewählte Eintrag wird aus deinem Verlauf entfernt.","confirm-weight",id);break;
  case "confirm-weight":state.weights=state.weights.filter(x=>x.id!==id);commit("Gewichtseintrag gelöscht.");break;
+ case "food-tab":nutritionView=id==="diary"?"diary":"plan";render();break;
+ case "food-week":{const n=Number(id);if(selectFoodWeek(n===1?foodNextWeek():n===-1?foodPrevWeek():null))render();break}
+ case "food-recipe":showFoodRecipe(id);break;
+ case "food-swap":showFoodSwap(id);break;
+ case "food-swap-confirm":replaceFoodSlot(id);break;
+ case "food-shopping":showFoodShopping();break;
+ case "food-copy":copyFoodShopping(id);break;
+ case "food-prefs":showFoodPrefs();break;
+ case "food-regenerate-prompt":confirmAction("Woche neu planen?","Die Gerichte und Häkchen dieser Woche werden ersetzt. Tagebuch, andere Wochen und EP bleiben erhalten.","food-regenerate",foodWeek());break;
+ case "food-regenerate":if(id===foodWeek()){state.mealPlans[id]=makeFoodWeek(id,state.nutritionPrefs,uid());commit("Woche neu geplant.")}break;
  case "add-meal":addMeal();break;
  case "delete-meal":confirmAction("Mahlzeit löschen?","Der ausgewählte Eintrag wird entfernt.","confirm-meal",id);break;
  case "confirm-meal":state.meals=state.meals.filter(x=>x.id!==id);commit("Mahlzeit gelöscht.");break;
  case "backup":{const blob=new Blob([JSON.stringify(state,null,2)],{type:"application/json"}),url=URL.createObjectURL(blob),link=document.createElement("a");link.href=url;link.download="questfit-backup-"+dateKey()+".json";link.click();setTimeout(()=>URL.revokeObjectURL(url),2000);toast("Backup erstellt.");break}
  case "import":$("#import-file").click();break;
- case "reset":confirmAction("Wirklich neu starten?","Deine Quests, Übungen, Mahlzeiten, Schritte, Schwimmeinheiten und Gewichte werden überschrieben. Exportiere vorher ein Backup.","confirm-reset");break;
+ case "reset":confirmAction("Wirklich neu starten?","Deine Quests, Übungen, Mahlzeiten, Wochenpläne, Schritte, Schwimmeinheiten und Gewichte werden überschrieben. Exportiere vorher ein Backup.","confirm-reset");break;
  case "confirm-reset":window.QF_REMOTE.initialProfile={name:state.profile.name,start:state.profile.start,target:state.profile.target};state=fresh();commit("QuestFit zurückgesetzt.");break;
 }});
 document.addEventListener("submit",ev=>{
  const f=ev.target,formId=f.getAttribute("id");
- if(!["settings-form","exercise-form","weight-form","meal-form","adjust-form","steps-form","swim-form","quest-result-form"].includes(formId))return;
+ if(!["settings-form","exercise-form","weight-form","meal-form","adjust-form","steps-form","swim-form","quest-result-form","nutrition-form"].includes(formId))return;
  ev.preventDefault();
  const d=Object.fromEntries(new FormData(f));
+ if(formId==="nutrition-form"){
+  const prefs={vegetarian:d.vegetarian==="on",maxMinutes:Number(d.maxMinutes),portions:Number(d.portions),portionFactor:Number(d.portionFactor),exclude:String(d.exclude||"").trim(),budget:Number(d.budget||0)};
+  if(!nutritionValid({nutritionPrefs:prefs})){toast("Bitte Optionen überprüfen.");return}
+  state.nutritionPrefs=prefs;commit("Optionen gespeichert. Neu geplante Wochen verwenden deine Auswahl.");return;
+ }
  if(formId==="quest-result-form"){
    const day=d.date||questDayKey(),q=currentQuest(d.questId,day),result=readQuestResult(q,d),before=stats().level;
    if(!result||!recordQuestResult(q,result.actual,result.sets)){toast("Bitte alle Sätze korrekt ausfüllen.");return}
@@ -613,7 +761,7 @@ const num=(n,a,b)=>typeof n==="number"&&Number.isFinite(n)&&n>=a&&n<=b;
 const focusValid=f=>["upper","lower","core","cardio","mobility"].includes(f);
 const unitValid=u=>["Wdh.","Min.","Sek.","Schritte"].includes(u);
 function validBackup(s){
- return !!(s&&s.version===3&&s.profile&&typeof s.profile.name==="string"&&num(s.profile.start,20,500)&&num(s.profile.target,20,500)&&[30,35,40,45].includes(s.profile.workoutMinutes)&&num(s.profile.stepGoal,500,20000)&&["leicht","normal"].includes(s.profile.difficulty)
+ return !!(s&&s.version===3&&nutritionValid(s)&&s.profile&&typeof s.profile.name==="string"&&num(s.profile.start,20,500)&&num(s.profile.target,20,500)&&[30,35,40,45].includes(s.profile.workoutMinutes)&&num(s.profile.stepGoal,500,20000)&&["leicht","normal"].includes(s.profile.difficulty)
  &&Array.isArray(s.exercises)&&s.exercises.every(e=>idValid(e.id)&&typeof e.name==="string"&&Object.hasOwn(groups,e.group)&&focusValid(e.focus)&&num(e.amount,1,1000)&&unitValid(e.unit)&&num(e.sets,1,10)&&num(e.minutes,1,60)&&["leicht","normal"].includes(e.difficulty)&&typeof e.enabled==="boolean"&&typeof e.note==="string"&&Array.isArray(e.details)&&e.details.every(x=>typeof x==="string"))
  &&s.days&&typeof s.days==="object"&&!Array.isArray(s.days)&&Object.entries(s.days).every(([day,d])=>dateValid(day)&&d.date===day&&typeof d.rest==="boolean"&&Object.hasOwn(kindNames,d.kind)&&Array.isArray(d.quests)&&d.quests.every(q=>idValid(q.id)&&typeof q.name==="string"&&Object.hasOwn(groups,q.group)&&focusValid(q.focus)&&num(q.amount,1,1000)&&unitValid(q.unit)&&num(q.sets,1,10)&&num(q.minutes,1,120)&&validQuestScore(q)&&["open","done","skipped"].includes(q.status)&&["exercise","warmup","cooldown"].includes(q.phase)&&(q.note==null||typeof q.note==="string")&&Array.isArray(q.details)&&q.details.every(x=>typeof x==="string")&&(q.completedAt==null||typeof q.completedAt==="string")))
  &&Array.isArray(s.weights)&&s.weights.every(w=>idValid(w.id)&&dateValid(w.date)&&num(w.value,20,500))
@@ -631,7 +779,7 @@ document.addEventListener("input",ev=>{
  preview.classList.toggle("penalty",!!result&&questReward(result.actual,questGoal(q))<0);
  preview.classList.toggle("xp",!result||questReward(result.actual,questGoal(q))>=0);
 });
-document.addEventListener("change",async ev=>{if(ev.target.id==="sw-date"){const row=$("#sw-replace-row");if(row){const today=ev.target.value===dateKey()&&daily().quests.some(q=>q.status==="open"&&q.focus==="cardio");row.hidden=!today;row.querySelector("input").checked=!!today}return}if(ev.target.id==="s-date") {const e=state.steps[ev.target.value];$("#s-count").value=e?.count??"";$("#s-pause").checked=!!e?.paused;if(e?.settled)toast("Dieser Tag ist bereits abgeschlossen.");return}if(ev.target.id!=="import-file")return;const file=ev.target.files[0];if(!file)return;try{if(file.size>8000000)throw Error();const imported=upgrade(JSON.parse(await file.text()));if(!validBackup(imported))throw Error();if(window.confirm("Dein aktueller Spielstand wird durch das Backup ersetzt. Fortfahren?")){state=imported;commit("Backup importiert.")}}catch{toast("Diese Datei ist kein gültiges QuestFit-Backup.")}finally{ev.target.value=""}});
+document.addEventListener("change",async ev=>{if(ev.target.dataset?.shopKey){const {shopKey,shopWeek}=ev.target.dataset,plan=state.mealPlans[shopWeek];if(plan&&foodShop(plan).some(x=>x.key===shopKey)){plan.checked=plan.checked.filter(x=>x!==shopKey);if(ev.target.checked)plan.checked.push(shopKey);save()}return}if(ev.target.id==="sw-date"){const row=$("#sw-replace-row");if(row){const today=ev.target.value===dateKey()&&daily().quests.some(q=>q.status==="open"&&q.focus==="cardio");row.hidden=!today;row.querySelector("input").checked=!!today}return}if(ev.target.id==="s-date") {const e=state.steps[ev.target.value];$("#s-count").value=e?.count??"";$("#s-pause").checked=!!e?.paused;if(e?.settled)toast("Dieser Tag ist bereits abgeschlossen.");return}if(ev.target.id!=="import-file")return;const file=ev.target.files[0];if(!file)return;try{if(file.size>8000000)throw Error();const imported=upgrade(JSON.parse(await file.text()));if(!validBackup(imported))throw Error();if(window.confirm("Dein aktueller Spielstand wird durch das Backup ersetzt. Fortfahren?")){state=imported;commit("Backup importiert.")}}catch{toast("Diese Datei ist kein gültiges QuestFit-Backup.")}finally{ev.target.value=""}});
 window.addEventListener("resize",()=>{if(page==="progress")drawChart()});
 window.addEventListener("hashchange",()=>navigate(location.hash.slice(1)));
 let lastDate=dateKey();setInterval(()=>{if(dateKey()!==lastDate){lastDate=dateKey();questDayOffset=0;if(modal.open)modal.close();render()}},30000);

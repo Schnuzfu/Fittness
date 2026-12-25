@@ -2,7 +2,7 @@
 <html lang="de">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#111714">
-<title>QuestFit · Dein Fitness-RPG</title><link rel="stylesheet" href="style.css?v=3.1.2">
+<title>QuestFit · Dein Fitness-RPG</title><link rel="stylesheet" href="style.css?v=3.2.0">
 </head>
 <body><div id="startup" class="startup" role="status"><section class="panel startup-panel"><h1>QuestFit <span class="accent">✦</span></h1><p class="panel-note">Dein Spielstand wird geladen …</p></section></div>
 <div class="shell" id="app-shell" hidden>
@@ -22,12 +22,13 @@
 <main class="main">
  <header class="topbar"><div><span class="status-dot"></span> DEIN ABENTEUER</div><div class="sync-top"><span id="sync-status" role="status">Laden …</span><button class="button subtle sm" id="reload-cloud" hidden>Serverstand laden</button><button class="button subtle sm" id="signout">Abmelden</button><span id="dateText"></span></div></header>
  <div id="view" aria-live="polite"></div>
- <footer>QuestFit 3.1.2 • Jeder Schritt zählt. Pausen auch.</footer>
+ <footer>QuestFit 3.2.0 • Jeder Schritt zählt. Pausen auch.</footer>
 </main>
 </div>
 <dialog id="modal"><div id="modalContent"></div></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="./config.js" defer></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
-<script src="./boot.js?v=3.1.2" defer></script>
+<script src="./recipes.js?v=3.2.0" defer></script>
+<script src="./boot.js?v=3.2.0" defer></script>
 </body></html>
