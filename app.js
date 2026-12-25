@@ -187,36 +187,57 @@ function selectFoodWeek(week){if(!week)return false;nutritionWeekOffset=Math.rou
 function foodShortDate(day){return new Intl.DateTimeFormat("de-DE",{day:"2-digit",month:"2-digit",timeZone:"Europe/Berlin"}).format(new Date(day+"T12:00:00Z"))}
 function foodRandom(key){let seed=2166136261;for(const c of key){seed=Math.imul(seed^c.charCodeAt(0),16777619)}return ()=>{seed=(seed+0x6D2B79F5)|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return ((t^t>>>14)>>>0)/4294967296}}
 function foodShuffled(list,rng){const result=[...list];for(let i=result.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[result[i],result[j]]=[result[j],result[i]]}return result}
-function foodEligible(r,prefs){
- const excluded=prefs.exclude.toLocaleLowerCase("de-DE").split(",").map(v=>v.trim()).filter(Boolean);
- return (!prefs.vegetarian||r.category==="veg")&&(!prefs.maxMinutes||r.minutes<=prefs.maxMinutes)&&!excluded.some(v=>r.ingredients.some(([id])=>FOOD.ingredients[id].name.toLocaleLowerCase("de-DE").includes(v)));
-}
 function foodTotals(r,factor=1){
  const n={kcal:0,protein:0,fiber:0,cost:0};
  for(const [id,g] of r.ingredients){const x=FOOD.ingredients[id];n.kcal+=x.kcal*g*factor/100;n.protein+=x.protein*g*factor/100;n.fiber+=x.fiber*g*factor/100;n.cost+=x.cost*g*factor/1000}
  return n;
 }
-function makeFoodWeek(week,prefs=state.nutritionPrefs,variation=""){
- const rng=foodRandom(week+"|"+state.profile.name+"|"+variation),prev=state.mealPlans[addDates(week,-7)],recent=new Set(prev?.slots.flat()||[]),used=new Set(),usedIngredients=new Map(),slots=Array.from({length:7},()=>[]);
- const target={breakfast:["veg","veg","veg","veg","veg","veg","fish"],lunch:["veg","veg","veg","veg","fish","meat","fish"],dinner:["veg","veg","veg","veg","fish","meat","meat"]};
+// Canonical menu v1. A fixed roster and a calendar-indexed rotation make the
+// recipe IDs identical on every account and device, independent of user state,
+// old weeks, preferences, or the order in which the weeks are opened.
+// Keep this roster/algorithm stable across releases; new schedules should
+// begin at an explicitly designated Monday rather than changing an active week.
+const SHARED_MENU_START="2026-12-21";
+const SHARED_MENU_V1={
+ breakfast:[{count:7,ids:"b01 b02 b03 b04 b05 b06 b07 b08 b09 b10 b11 b12 b13 b14 b15 b16 b17 b18 b19 b20".split(" ")}],
+ lunch:[{count:4,ids:"l01 l04 l05 l06 l07 l08 l10 l11 l13 l14 l16 l18 l19 l20 l22 l25".split(" ")},{count:2,ids:"l02 l09 l15 l23".split(" ")},{count:1,ids:"l03 l12 l17 l21 l24".split(" ")}],
+ dinner:[{count:4,ids:"d02 d04 d06 d08 d10 d12 d14 d16 d18 d20 d23 d24 d27 d29 d30 d32 d34 d35".split(" ")},{count:1,ids:"d01 d07 d13 d17 d21 d26 d33".split(" ")},{count:2,ids:"d03 d05 d09 d11 d15 d19 d22 d25 d28 d31".split(" ")}]
+};
+function sharedFoodSlots(week){
+ const monday=weekKey(week),index=Math.round((Date.parse(monday+"T12:00:00Z")-Date.parse(SHARED_MENU_START+"T12:00:00Z"))/604800000);
+ const slots=Array.from({length:7},()=>[]);
  for(const kind of foodKinds){
-  const valid=FOOD.recipes.filter(r=>r.meal===kind&&foodEligible(r,prefs));
-  const types=foodShuffled(prefs.vegetarian?Array(7).fill("veg"):target[kind],rng);
-  for(let i=0;i<7;i++){
-   let candidates=valid.filter(r=>!used.has(r.id));
-   const newOnes=candidates.filter(r=>!recent.has(r.id));if(newOnes.length)candidates=newOnes;
-   const matching=candidates.filter(r=>r.category===types[i]);if(matching.length)candidates=matching;
-   const scored=candidates.map(r=>({r,score:rng()*4+r.ingredients.reduce((a,[id])=>a+Math.min(2,usedIngredients.get(id)||0)*.10,0)})).sort((a,b)=>b.score-a.score);
-   const pick=scored[0]?.r;
-   slots[i].push(pick?.id||null);
-   if(pick){used.add(pick.id);for(const [id] of pick.ingredients)usedIngredients.set(id,(usedIngredients.get(id)||0)+1)}
-  }
+  const selected=[];
+  SHARED_MENU_V1[kind].forEach((pool,i)=>{
+   const ordered=foodShuffled(pool.ids,foodRandom("questfit-shared-menu-v1|"+kind+"|"+i));
+   const offset=((index*pool.count)%ordered.length+ordered.length)%ordered.length;
+   for(let j=0;j<pool.count;j++)selected.push(ordered[(offset+j)%ordered.length]);
+  });
+  const orderedWeek=foodShuffled(selected,foodRandom("questfit-shared-menu-v1|"+monday+"|"+kind));
+  for(let day=0;day<7;day++)slots[day].push(orderedWeek[day]);
  }
- return {slots,checked:[],portions:prefs.portions,portionFactor:prefs.portionFactor,budget:prefs.budget};
+ return slots;
+}
+function makeFoodWeek(week,prefs=state.nutritionPrefs){
+ return {slots:sharedFoodSlots(week),sharedMenuVersion:1,checked:[],portions:prefs.portions,portionFactor:prefs.portionFactor,budget:prefs.budget};
 }
 function ensureFoodWeek(week=foodWeek()){
  if(!Object.hasOwn(state.mealPlans,week)){state.mealPlans[week]=makeFoodWeek(week);save()}
- return state.mealPlans[week];
+ const plan=state.mealPlans[week];
+ // Retain already archived personal plans from before the common schedule.
+ // From release week onward, normalize every saved plan to the shared menu.
+ if(week>=SHARED_MENU_START||plan.sharedMenuVersion===1){
+  const fixed=sharedFoodSlots(week),changed=JSON.stringify(plan.slots)!==JSON.stringify(fixed);
+  if(changed||plan.sharedMenuVersion!==1){
+   if(changed){
+    // Preserve former selections in backups; clear checks only when the list changes.
+    if(!plan.previousPersonalSlots&&plan.sharedMenuVersion!==1)plan.previousPersonalSlots=plan.slots;
+    plan.slots=fixed;plan.checked=[];
+   }
+   plan.sharedMenuVersion=1;save();
+  }
+ }
+ return plan;
 }
 function foodSlot(id){
  const match=/^(\d{4}-\d{2}-\d{2}):(\d):([0-2])$/.exec(id||"");if(!match)return null;
@@ -247,8 +268,7 @@ function foodWeekCalories(plan){
 function foodCard(week,plan,i,j){
  const id=plan.slots[i][j],r=foodById.get(id),slot=week+":"+i+":"+j,kind=foodKinds[j];
  return '<div class="food-slot"><span class="food-mobile-label">'+foodLabels[kind]+' · '+(j===2?"warm":"kalt")+'</span>'+
- (r?'<button class="food-recipe" type="button" data-action="food-recipe" data-id="'+slot+'"><span class="food-recipe-title">'+esc(r.name)+'</span><span class="food-card-energy">~ '+foodKcal(foodTotals(r,plan.portionFactor).kcal)+'</span><span class="food-recipe-meta">'+r.minutes+' Min. · '+foodCategories[r.category]+' <span aria-hidden="true">›</span></span></button>':'<div class="food-recipe missing">Kein passendes Rezept</div>')+
- button(r?"⇄ Tauschen":"+ Rezept auswählen","food-swap","subtle sm",'data-id="'+slot+'" aria-label="'+foodLabels[kind]+' '+dayNames[i]+' tauschen"')+'</div>';
+ (r?'<button class="food-recipe" type="button" data-action="food-recipe" data-id="'+slot+'"><span class="food-recipe-title">'+esc(r.name)+'</span><span class="food-card-energy">~ '+foodKcal(foodTotals(r,plan.portionFactor).kcal)+'</span><span class="food-recipe-meta">'+r.minutes+' Min. · '+foodCategories[r.category]+' <span aria-hidden="true">›</span></span></button>':'<div class="food-recipe missing">Kein Gericht geplant</div>')+'</div>';
 }
 function renderFood(){
  const tabs='<div class="food-tabs">'+button("Wochenplan","food-tab",nutritionView==="plan"?"primary":"subtle",'data-id="plan" aria-pressed="'+(nutritionView==="plan")+'"')+button("Tagebuch","food-tab",nutritionView==="diary"?"primary":"subtle",'data-id="diary" aria-pressed="'+(nutritionView==="diary")+'"')+'</div>';
@@ -257,30 +277,19 @@ function renderFood(){
  const prevAllowed=!!foodPrevWeek(week),nextAllowed=!!foodNextWeek(week);
  const cost=foodShop(plan).reduce((s,x)=>s+x.cost*x.g/1000,0),filled=plan.slots.flat().filter(id=>foodById.has(id)).length;
  const period=foodShortDate(week)+" – "+dateLabel(addDates(week,6)),weekCalories=foodWeekCalories(plan);
- return heading("Ernährung","Dein abwechslungsreicher Wochenplan. Jeden Montag beginnt eine neue Woche.")+tabs+
- '<section class="panel food-overview"><div class="food-weekbar"><div class="food-week-select">'+button("‹","food-week","sm",'data-id="-1" aria-label="Vorherige Woche" '+(prevAllowed?"":"disabled"))+'<div><span class="eyebrow">'+(nutritionWeekOffset===0?"Aktuelle Woche":nutritionWeekOffset===1?"Nächste Woche":"Vergangene Woche")+'</span><h2>'+esc(period)+'</h2></div>'+button("›","food-week","sm",'data-id="1" aria-label="Nächste Woche" '+(nextAllowed?"":"disabled"))+'</div><div class="food-actions">'+button("Einkaufsliste","food-shopping","primary")+button("Portionen","food-plan-portions","sm")+button("Optionen","food-prefs","sm")+'</div></div>'+
+ return heading("Ernährung","Alle Nutzer erhalten denselben festen Wochenplan. Neue Gerichte gibt es jeden Montag.")+tabs+
+ '<section class="panel food-overview"><div class="food-weekbar"><div class="food-week-select">'+button("‹","food-week","sm",'data-id="-1" aria-label="Vorherige Woche" '+(prevAllowed?"":"disabled"))+'<div><span class="eyebrow">'+(week<SHARED_MENU_START&&plan.sharedMenuVersion!==1?"Archiv · persönlicher Altplan":nutritionWeekOffset===0?"Aktuelle Woche":nutritionWeekOffset===1?"Nächste Woche":"Vergangene Woche")+'</span><h2>'+esc(period)+'</h2></div>'+button("›","food-week","sm",'data-id="1" aria-label="Nächste Woche" '+(nextAllowed?"":"disabled"))+'</div><div class="food-actions">'+button("Einkaufsliste","food-shopping","primary")+button("Portionen","food-plan-portions","sm")+button("Optionen","food-prefs","sm")+'</div></div>'+
  '<div class="food-summary"><span><strong>'+filled+'/21</strong> Gerichte</span><span><strong>'+plan.portions+'</strong> '+(plan.portions===1?"Person":"Personen")+'</span><span><strong>'+foodFactor(plan.portionFactor)+'×</strong> Rezeptportion</span>'+(weekCalories!==null?'<span class="weekly-energy"><strong>~ '+foodKcal(weekCalories)+'</strong> Ø pro geplantem Tag / Person</span>':'')+'<span><strong>'+foodPrice(cost)+'</strong> Zutatenwert'+(plan.budget?' / '+fmt(plan.budget)+' € Budget':'')+'</span></div>'+
  '<div class="food-grid"><div class="food-grid-header"><span>Tag</span><span>Frühstück <small>kalt</small></span><span>Mittagessen <small>kalt</small></span><span>Abendessen <small>warm</small></span></div>'+
  plan.slots.map((_,i)=>'<div class="food-day '+(addDates(week,i)===dateKey()?"is-today":"")+'"><div class="food-day-label"><strong>'+dayNames[i]+'</strong><small>'+foodShortDate(addDates(week,i))+(addDates(week,i)===dateKey()?" · Heute":"")+'</small><span class="food-day-energy'+(foodDayCalories(plan,i).complete?"":" incomplete")+'">~ '+foodKcal(foodDayCalories(plan,i).calories)+(foodDayCalories(plan,i).complete?"":" · Teilplan")+'</span></div>'+foodKinds.map((_,j)=>foodCard(week,plan,i,j)).join("")+'</div>').join("")+'</div>'+
- '<div class="food-foot"><p class="panel-note">Klicke auf ein Gericht für Zutaten, Nährwertschätzungen und Zubereitung. Frühstück und Mittagessen werden kalt gegessen; manche Gerichte werden dafür vorgekocht. Zutatenpreise sind grobe Planungswerte (verwendete Mengen, keine Packungspreise).</p>'+button("Woche neu planen","food-regenerate-prompt","subtle sm")+'</div></section>'+
- '<p class="panel-note food-note">Kalorienwerte beziehen sich nur auf die drei geplanten Mahlzeiten pro Person, nicht auf den gesamten Tagesbedarf. Getränke, Extras und Snacks kommen gegebenenfalls hinzu. Die kompakteren Basisportionen liegen im Rezeptpool bei etwa 1.800 kcal für die drei Mahlzeiten im Tagesmittel. Das ist kein persönliches Tageslimit. Bei deiner Aktivität können mehr Energie und zusätzliche Mahlzeiten sinnvoll sein. Passe die Mengen an Hunger, Aktivität und Bedarf an, z. B. mit Joghurt, Obst, Nüssen oder Brot. Essen und Gewicht verändern deine EP nicht.</p>';
+ '<div class="food-foot"><p class="panel-note">Klicke auf ein Gericht für Zutaten, Nährwertschätzungen und Zubereitung. Die Gerichte sind festgelegt und können nicht getauscht werden. Frühstück und Mittagessen werden kalt gegessen; manche Gerichte werden dafür vorgekocht. Zutatenpreise sind grobe Planungswerte (verwendete Mengen, keine Packungspreise).</p>'+'</div></section>'+ 
+ '<p class="panel-note food-note">Kalorienwerte beziehen sich nur auf die drei geplanten Mahlzeiten pro Person, nicht auf den gesamten Tagesbedarf. Getränke, Extras und Snacks kommen gegebenenfalls hinzu. Die kompakteren Basisportionen liegen im Rezeptpool bei etwa 1.800 kcal für die drei Mahlzeiten im Tagesmittel. Das ist kein persönliches Tageslimit. Bei deiner Aktivität können mehr Energie und zusätzliche Mahlzeiten sinnvoll sein. Passe die Mengen an Hunger, Aktivität und Bedarf an, z. B. mit Joghurt, Obst, Nüssen oder Brot. Bei Allergien oder Unverträglichkeiten ungeeignete Gerichte auslassen oder außerhalb des gemeinsamen Plans passend ersetzen; prüfe die Zutaten. Essen und Gewicht verändern deine EP nicht.</p>';
 }
 function showFoodRecipe(id){
  const s=foodSlot(id);if(!s?.r){toast("Dieses Rezept ist nicht verfügbar.");return}
  const {r,plan,d,m,week}=s,totals=foodTotals(r,plan.portionFactor),factor=plan.portions*plan.portionFactor;
  const lines=r.ingredients.map(([key,g])=>'<li><span>'+esc(FOOD.ingredients[key].name)+'</span><strong>'+esc(foodAmount(key,g*factor))+'</strong></li>').join("");
- dialog(r.name,dayNames[d]+" · "+foodLabels[foodKinds[m]]+" · "+(m===2?"warm":"kalt")+" · "+r.minutes+" Min. (ggf. zusätzliche Kühlzeit)",'<div class="food-facts"><span><strong>~'+Math.round(totals.kcal/10)*10+'</strong> kcal</span><span><strong>~'+Math.round(totals.protein)+'</strong> g Protein</span><span><strong>~'+Math.round(totals.fiber)+'</strong> g Ballaststoffe</span></div><p class="panel-note">Nährwerte pro Person bei '+foodFactor(plan.portionFactor)+'× Rezeptportion · grob geschätzt</p><h3>Zutaten für '+plan.portions+' '+(plan.portions===1?"Person":"Personen")+'</h3><ul class="food-ingredients">'+lines+'</ul><p class="panel-note">Salz, Pfeffer und Gewürze nach Geschmack; Wasser zum Kochen nach Bedarf. '+foodPrice(totals.cost*plan.portions)+' Zutatenwert für diese Mengen.</p><h3>Zubereitung</h3><ol class="food-instructions">'+r.steps.map(t=>'<li>'+esc(t.trim())+'</li>').join("")+'</ol>'+(m!==2?'<p class="panel-note">Vorgekochte Zutaten rasch abkühlen und gekühlt aufbewahren bzw. transportieren. TK-Beeren nach Packungsangabe zubereiten und abkühlen lassen.</p>':'')+'<div class="form-actions">'+button("Tauschen","food-swap","sm",'data-id="'+id+'"')+button("Schließen","close","primary")+'</div>');
-}
-function showFoodSwap(id){
- const s=foodSlot(id);if(!s)return;
- const used=new Set(s.plan.slots.flat()),kind=foodKinds[s.m];
- const candidates=FOOD.recipes.filter(r=>r.meal===kind&&!used.has(r.id)&&foodEligible(r,state.nutritionPrefs)).sort((a,b)=>a.name.localeCompare(b.name,"de"));
- if(modal.open)modal.close();
- dialog("Gericht tauschen",dayNames[s.d]+" · "+foodLabels[kind],(candidates.length?'<div class="food-swap-list">'+candidates.map(r=>'<button class="food-swap-option" type="button" data-action="food-swap-confirm" data-id="'+id+':'+r.id+'"><strong>'+esc(r.name)+'</strong><small>'+r.minutes+' Min. · '+foodCategories[r.category]+' · ~ '+foodKcal(foodTotals(r,s.plan.portionFactor).kcal)+'</small></button>').join("")+'</div>':'<p class="panel-note">Keine weiteren passenden Gerichte. Lockere bei Bedarf die Rezeptfilter unter Optionen.</p>')+'<div class="form-actions">'+button("Abbrechen","close","subtle")+'</div>');
-}
-function replaceFoodSlot(id){
- const parts=(id||"").split(":"),recipe=foodById.get(parts.pop()),s=foodSlot(parts.join(":"));if(!s||!recipe||recipe.meal!==foodKinds[s.m]||s.plan.slots.flat().includes(recipe.id)||!foodEligible(recipe,state.nutritionPrefs))return false;
- s.plan.slots[s.d][s.m]=recipe.id;s.plan.checked=[];commit("Gericht ausgetauscht. Einkaufsliste aktualisiert.");return true;
+ dialog(r.name,dayNames[d]+" · "+foodLabels[foodKinds[m]]+" · "+(m===2?"warm":"kalt")+" · "+r.minutes+" Min. (ggf. zusätzliche Kühlzeit)",'<div class="food-facts"><span><strong>~'+Math.round(totals.kcal/10)*10+'</strong> kcal</span><span><strong>~'+Math.round(totals.protein)+'</strong> g Protein</span><span><strong>~'+Math.round(totals.fiber)+'</strong> g Ballaststoffe</span></div><p class="panel-note">Nährwerte pro Person bei '+foodFactor(plan.portionFactor)+'× Rezeptportion · grob geschätzt</p><h3>Zutaten für '+plan.portions+' '+(plan.portions===1?"Person":"Personen")+'</h3><ul class="food-ingredients">'+lines+'</ul><p class="panel-note">Salz, Pfeffer und Gewürze nach Geschmack; Wasser zum Kochen nach Bedarf. '+foodPrice(totals.cost*plan.portions)+' Zutatenwert für diese Mengen.</p><h3>Zubereitung</h3><ol class="food-instructions">'+r.steps.map(t=>'<li>'+esc(t.trim())+'</li>').join("")+'</ol>'+(m!==2?'<p class="panel-note">Vorgekochte Zutaten rasch abkühlen und gekühlt aufbewahren bzw. transportieren. TK-Beeren nach Packungsangabe zubereiten und abkühlen lassen.</p>':'')+'<div class="form-actions">'+button("Schließen","close","primary")+'</div>');
 }
 function showFoodShopping(){
  const week=foodWeek(),plan=ensureFoodWeek(week),items=foodShop(plan);
@@ -390,7 +399,7 @@ async function copyFoodShopping(week){
 
 function showFoodPlanPortions(){
  const week=foodWeek(),p=ensureFoodWeek(week);
- dialog("Portionen dieser Woche","Ändere die Mengen, ohne die Gerichte neu auszulosen. Die Einkaufsliste wird entsprechend neu berechnet.",formWrap("food-plan-portions-form",
+ dialog("Portionen dieser Woche","Ändere die Mengen für dich. Die gemeinsamen Gerichte bleiben unverändert, die Einkaufsliste wird neu berechnet.",formWrap("food-plan-portions-form",
  '<input type="hidden" name="week" value="'+week+'">'+
  field("fp-portions","Personen",'<select id="fp-portions" name="portions">'+[1,2,3,4,5,6].map(v=>'<option value="'+v+'" '+(v===p.portions?"selected":"")+'>'+v+'</option>').join("")+'</select>')+
  field("fp-factor","Rezeptportion je Person",'<select id="fp-factor" name="portionFactor">'+foodPortionFactors.map(v=>'<option value="'+v+'" '+(v===p.portionFactor?"selected":"")+'>'+foodFactor(v)+'×</option>').join("")+'</select>')+
@@ -400,22 +409,17 @@ function showFoodPlanPortions(){
 function showFoodPrefs(){
  const p=state.nutritionPrefs;
  const select=(name,values,current,labels)=>'<select id="nf-'+name+'" name="'+name+'">'+values.map((v,i)=>'<option value="'+v+'" '+(v===current?"selected":"")+'>'+labels[i]+'</option>').join("")+'</select>';
- dialog("Ernährungsoptionen","Einstellungen für neue Wochen und Rezeptvorschläge. Die angezeigte Woche kannst du danach auf Wunsch neu planen.",formWrap("nutrition-form",
- '<label class="check"><input name="vegetarian" type="checkbox" '+(p.vegetarian?"checked":"")+'> Nur vegetarische Gerichte</label>'+
- field("nf-maxMinutes","Maximale Zubereitungszeit",select("maxMinutes",[0,15,20,30,40,50],p.maxMinutes,["Egal","15 Minuten","20 Minuten","30 Minuten","40 Minuten","50 Minuten"]))+
- '<p class="panel-note">Bei engen Filtern kann ein Platz frei bleiben. Abkühl- und Quellzeit können zusätzlich anfallen.</p>'+
+ dialog("Ernährungsoptionen","Alle Nutzer erhalten die gleichen Gerichte. Deine Einstellungen ändern nur die Mengen und den Budgetvergleich für künftige Wochen.",formWrap("nutrition-form",
  field("nf-portions","Für wie viele Personen?",select("portions",[1,2,3,4,5,6],p.portions,["1 Person","2 Personen","3 Personen","4 Personen","5 Personen","6 Personen"]))+
  field("nf-portionFactor","Portionsgröße pro Person",select("portionFactor",foodPortionFactors,p.portionFactor,["1× Basisportion","1,1×","1,15×","1,25×","1,5×","1,75×","2×"]))+
- field("nf-exclude","Zutaten ausschließen (optional)",'<input id="nf-exclude" name="exclude" maxlength="200" value="'+esc(p.exclude)+'" placeholder="z. B. Champignons, Paprika">')+
- '<p class="panel-note">Kommagetrennte Wörter werden in Zutatennamen gesucht. Keine Garantie für Allergene oder Spuren; Produktetiketten prüfen.</p>'+
  field("nf-budget","Ungefähres Wochenbudget (€; 0 = egal)",'<input id="nf-budget" name="budget" type="number" step="1" min="0" max="2000" value="'+p.budget+'">')+
- '<p class="panel-note">Das Budget wird nur zum Vergleich angezeigt, nicht als strikter Filter. Portionsgrößen sind anpassbar; iss bei Hunger zusätzlich.</p>'));
+ '<p class="panel-note">Das Budget wird nur zum Vergleich angezeigt. Gerichte und Rezeptfolge bleiben für alle Nutzer gleich. Portionsgrößen sind anpassbar; iss bei Hunger zusätzlich.</p>'));
 }
 function nutritionValid(s){
  if(s.nutritionPrefs!=null){const p=s.nutritionPrefs;if(typeof p!=="object"||typeof p.vegetarian!=="boolean"||![0,15,20,30,40,50].includes(p.maxMinutes)||!Number.isInteger(p.portions)||!num(p.portions,1,6)||!foodPortionFactors.includes(p.portionFactor)||typeof p.exclude!=="string"||p.exclude.length>200||!num(p.budget,0,2000))return false}
  if(s.mealPlans!=null){if(typeof s.mealPlans!=="object"||Array.isArray(s.mealPlans))return false;
  for(const [week,p] of Object.entries(s.mealPlans)){
-  if(!dateValid(week)||weekKey(week)!==week||!p||!Array.isArray(p.slots)||p.slots.length!==7||!p.slots.every(row=>Array.isArray(row)&&row.length===3&&row.every(id=>id===null||idValid(id)))||!Array.isArray(p.checked)||!p.checked.every(id=>idValid(id))||!Number.isInteger(p.portions)||!num(p.portions,1,6)||!foodPortionFactors.includes(p.portionFactor)||!num(p.budget,0,2000))return false;
+  if(!dateValid(week)||weekKey(week)!==week||!p||!Array.isArray(p.slots)||p.slots.length!==7||!p.slots.every(row=>Array.isArray(row)&&row.length===3&&row.every(id=>id===null||idValid(id)))||(p.sharedMenuVersion!=null&&p.sharedMenuVersion!==1)||(p.previousPersonalSlots!=null&&(!Array.isArray(p.previousPersonalSlots)||p.previousPersonalSlots.length!==7||!p.previousPersonalSlots.every(row=>Array.isArray(row)&&row.length===3&&row.every(id=>id===null||idValid(id)))))||!Array.isArray(p.checked)||!p.checked.every(id=>idValid(id))||!Number.isInteger(p.portions)||!num(p.portions,1,6)||!foodPortionFactors.includes(p.portionFactor)||!num(p.budget,0,2000))return false;
  }}
  return true;
 }
@@ -807,15 +811,11 @@ switch(a){
  case "food-tab":nutritionView=id==="diary"?"diary":"plan";render();break;
  case "food-week":{const n=Number(id);if(selectFoodWeek(n===1?foodNextWeek():n===-1?foodPrevWeek():null))render();break}
  case "food-recipe":showFoodRecipe(id);break;
- case "food-swap":showFoodSwap(id);break;
- case "food-swap-confirm":replaceFoodSlot(id);break;
  case "food-shopping":showFoodShopping();break;
  case "food-copy":copyFoodShopping(id);break;
  case "food-pdf":downloadFoodShoppingPdf(id);break;
  case "food-prefs":showFoodPrefs();break;
  case "food-plan-portions":showFoodPlanPortions();break;
- case "food-regenerate-prompt":confirmAction("Woche neu planen?","Die Gerichte und Häkchen dieser Woche werden ersetzt. Tagebuch, andere Wochen und EP bleiben erhalten.","food-regenerate",foodWeek());break;
- case "food-regenerate":if(id===foodWeek()){state.mealPlans[id]=makeFoodWeek(id,state.nutritionPrefs,uid());commit("Woche neu geplant.")}break;
  case "add-meal":addMeal();break;
  case "delete-meal":confirmAction("Mahlzeit löschen?","Der ausgewählte Eintrag wird entfernt.","confirm-meal",id);break;
  case "confirm-meal":state.meals=state.meals.filter(x=>x.id!==id);commit("Mahlzeit gelöscht.");break;
@@ -837,9 +837,9 @@ document.addEventListener("submit",ev=>{
   commit("Portionen aktualisiert.");return;
  }
  if(formId==="nutrition-form"){
-  const prefs={vegetarian:d.vegetarian==="on",maxMinutes:Number(d.maxMinutes),portions:Number(d.portions),portionFactor:Number(d.portionFactor),exclude:String(d.exclude||"").trim(),budget:Number(d.budget||0)};
+  const prefs={...state.nutritionPrefs,portions:Number(d.portions),portionFactor:Number(d.portionFactor),budget:Number(d.budget||0)};
   if(!nutritionValid({nutritionPrefs:prefs})){toast("Bitte Optionen überprüfen.");return}
-  state.nutritionPrefs=prefs;commit("Optionen gespeichert. Neu geplante Wochen verwenden deine Auswahl.");return;
+  state.nutritionPrefs=prefs;commit("Optionen gespeichert. Künftige Wochen übernehmen deine Mengen und dein Budget.");return;
  }
  if(formId==="quest-result-form"){
    const day=d.date||questDayKey(),q=currentQuest(d.questId,day),result=readQuestResult(q,d),before=stats().level;

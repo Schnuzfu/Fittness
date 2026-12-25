@@ -116,3 +116,6 @@
 /* Persistent release number below the QuestFit logo. */
 .brand .brand-version{margin-top:5px;font-size:11px;font-weight:600;letter-spacing:.15px;color:var(--muted)}
 .brand-icon{flex-shrink:0}
+/* One fixed recipe card per meal; no floating swap action. */
+.food-slot .food-recipe{width:100%}
+@media(max-width:850px){.food-slot{grid-template-columns:minmax(0,1fr)}}
