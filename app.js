@@ -173,6 +173,7 @@ function classicLibraryMigration(s){
  return s;
 }
 // Nutrition lives alongside the existing v3 save, independent of exercise XP.
+const foodPortionFactors=[1,1.1,1.15,1.25,1.5,1.75,2];
 const nutritionDefaults=()=>({vegetarian:false,maxMinutes:0,portions:1,portionFactor:1,exclude:"",budget:0});
 const FOOD=window.QUESTFIT_RECIPES;
 const foodKinds=["breakfast","lunch","dinner"],foodLabels={breakfast:"Frühstück",lunch:"Mittagessen",dinner:"Abendessen"},foodCategories={veg:"Vegetarisch",fish:"Fisch",meat:"Fleisch"},dayNames=["Montag","Dienstag","Mittwoch","Donnerstag","Freitag","Samstag","Sonntag"];
@@ -233,10 +234,20 @@ function foodAmount(key,g){
  return fmt(Math.round(g))+" g";
 }
 function foodPrice(n){return "ca. "+Math.round(n)+" €"}
+function foodDayCalories(plan,i){
+ const meals=plan.slots[i].map(id=>foodById.get(id)).filter(Boolean);
+ return {calories:meals.reduce((sum,r)=>sum+foodTotals(r,plan.portionFactor).kcal,0),complete:meals.length===3};
+}
+function foodFactor(value){return Number(value).toLocaleString("de-DE",{maximumFractionDigits:2})}
+function foodKcal(amount){return fmt(Math.round(amount/10)*10)+" kcal"}
+function foodWeekCalories(plan){
+ const days=plan.slots.map((_,i)=>foodDayCalories(plan,i)).filter(x=>x.complete);
+ return days.length?days.reduce((a,x)=>a+x.calories,0)/days.length:null;
+}
 function foodCard(week,plan,i,j){
  const id=plan.slots[i][j],r=foodById.get(id),slot=week+":"+i+":"+j,kind=foodKinds[j];
  return '<div class="food-slot"><span class="food-mobile-label">'+foodLabels[kind]+' · '+(j===2?"warm":"kalt")+'</span>'+
- (r?'<button class="food-recipe" type="button" data-action="food-recipe" data-id="'+slot+'"><span class="food-recipe-title">'+esc(r.name)+'</span><span class="food-recipe-meta">'+r.minutes+' Min. · '+foodCategories[r.category]+' <span aria-hidden="true">›</span></span></button>':'<div class="food-recipe missing">Kein passendes Rezept</div>')+
+ (r?'<button class="food-recipe" type="button" data-action="food-recipe" data-id="'+slot+'"><span class="food-recipe-title">'+esc(r.name)+'</span><span class="food-card-energy">~ '+foodKcal(foodTotals(r,plan.portionFactor).kcal)+'</span><span class="food-recipe-meta">'+r.minutes+' Min. · '+foodCategories[r.category]+' <span aria-hidden="true">›</span></span></button>':'<div class="food-recipe missing">Kein passendes Rezept</div>')+
  button(r?"⇄ Tauschen":"+ Rezept auswählen","food-swap","subtle sm",'data-id="'+slot+'" aria-label="'+foodLabels[kind]+' '+dayNames[i]+' tauschen"')+'</div>';
 }
 function renderFood(){
@@ -245,27 +256,27 @@ function renderFood(){
  const week=foodWeek(),plan=ensureFoodWeek(week);
  const prevAllowed=!!foodPrevWeek(week),nextAllowed=!!foodNextWeek(week);
  const cost=foodShop(plan).reduce((s,x)=>s+x.cost*x.g/1000,0),filled=plan.slots.flat().filter(id=>foodById.has(id)).length;
- const period=foodShortDate(week)+" – "+dateLabel(addDates(week,6));
+ const period=foodShortDate(week)+" – "+dateLabel(addDates(week,6)),weekCalories=foodWeekCalories(plan);
  return heading("Ernährung","Dein abwechslungsreicher Wochenplan. Jeden Montag beginnt eine neue Woche.")+tabs+
- '<section class="panel food-overview"><div class="food-weekbar"><div class="food-week-select">'+button("‹","food-week","sm",'data-id="-1" aria-label="Vorherige Woche" '+(prevAllowed?"":"disabled"))+'<div><span class="eyebrow">'+(nutritionWeekOffset===0?"Aktuelle Woche":nutritionWeekOffset===1?"Nächste Woche":"Vergangene Woche")+'</span><h2>'+esc(period)+'</h2></div>'+button("›","food-week","sm",'data-id="1" aria-label="Nächste Woche" '+(nextAllowed?"":"disabled"))+'</div><div class="food-actions">'+button("Einkaufsliste","food-shopping","primary")+button("Optionen","food-prefs","sm")+'</div></div>'+
- '<div class="food-summary"><span><strong>'+filled+'/21</strong> Gerichte</span><span><strong>'+plan.portions+'</strong> '+(plan.portions===1?"Person":"Personen")+'</span><span><strong>'+fmt(plan.portionFactor)+'×</strong> Rezeptportion</span><span><strong>'+foodPrice(cost)+'</strong> Zutatenwert'+(plan.budget?' / '+fmt(plan.budget)+' € Budget':'')+'</span></div>'+
+ '<section class="panel food-overview"><div class="food-weekbar"><div class="food-week-select">'+button("‹","food-week","sm",'data-id="-1" aria-label="Vorherige Woche" '+(prevAllowed?"":"disabled"))+'<div><span class="eyebrow">'+(nutritionWeekOffset===0?"Aktuelle Woche":nutritionWeekOffset===1?"Nächste Woche":"Vergangene Woche")+'</span><h2>'+esc(period)+'</h2></div>'+button("›","food-week","sm",'data-id="1" aria-label="Nächste Woche" '+(nextAllowed?"":"disabled"))+'</div><div class="food-actions">'+button("Einkaufsliste","food-shopping","primary")+button("Portionen","food-plan-portions","sm")+button("Optionen","food-prefs","sm")+'</div></div>'+
+ '<div class="food-summary"><span><strong>'+filled+'/21</strong> Gerichte</span><span><strong>'+plan.portions+'</strong> '+(plan.portions===1?"Person":"Personen")+'</span><span><strong>'+foodFactor(plan.portionFactor)+'×</strong> Rezeptportion</span>'+(weekCalories!==null?'<span class="weekly-energy"><strong>~ '+foodKcal(weekCalories)+'</strong> Ø pro geplantem Tag / Person</span>':'')+'<span><strong>'+foodPrice(cost)+'</strong> Zutatenwert'+(plan.budget?' / '+fmt(plan.budget)+' € Budget':'')+'</span></div>'+
  '<div class="food-grid"><div class="food-grid-header"><span>Tag</span><span>Frühstück <small>kalt</small></span><span>Mittagessen <small>kalt</small></span><span>Abendessen <small>warm</small></span></div>'+
- plan.slots.map((_,i)=>'<div class="food-day '+(addDates(week,i)===dateKey()?"is-today":"")+'"><div class="food-day-label"><strong>'+dayNames[i]+'</strong><small>'+foodShortDate(addDates(week,i))+(addDates(week,i)===dateKey()?" · Heute":"")+'</small></div>'+foodKinds.map((_,j)=>foodCard(week,plan,i,j)).join("")+'</div>').join("")+'</div>'+
+ plan.slots.map((_,i)=>'<div class="food-day '+(addDates(week,i)===dateKey()?"is-today":"")+'"><div class="food-day-label"><strong>'+dayNames[i]+'</strong><small>'+foodShortDate(addDates(week,i))+(addDates(week,i)===dateKey()?" · Heute":"")+'</small><span class="food-day-energy'+(foodDayCalories(plan,i).complete?"":" incomplete")+'">~ '+foodKcal(foodDayCalories(plan,i).calories)+(foodDayCalories(plan,i).complete?"":" · Teilplan")+'</span></div>'+foodKinds.map((_,j)=>foodCard(week,plan,i,j)).join("")+'</div>').join("")+'</div>'+
  '<div class="food-foot"><p class="panel-note">Klicke auf ein Gericht für Zutaten, Nährwertschätzungen und Zubereitung. Frühstück und Mittagessen werden kalt gegessen; manche Gerichte werden dafür vorgekocht. Zutatenpreise sind grobe Planungswerte (verwendete Mengen, keine Packungspreise).</p>'+button("Woche neu planen","food-regenerate-prompt","subtle sm")+'</div></section>'+
- '<p class="panel-note food-note">Der Plan ist eine flexible Idee für ausgewogene Mahlzeiten, kein vorgeschriebenes Kalorienziel. Passe die Portionen deinem Hunger und deiner Aktivität an; bei Bedarf sind zusätzliche Snacks und Beilagen völlig in Ordnung. Essen und Gewicht verändern deine EP nicht.</p>';
+ '<p class="panel-note food-note">Kalorienwerte beziehen sich nur auf die drei geplanten Mahlzeiten pro Person, nicht auf den gesamten Tagesbedarf. Getränke, Extras und Snacks kommen gegebenenfalls hinzu. Die kompakteren Basisportionen liegen im Rezeptpool bei etwa 1.800 kcal für die drei Mahlzeiten im Tagesmittel. Das ist kein persönliches Tageslimit. Bei deiner Aktivität können mehr Energie und zusätzliche Mahlzeiten sinnvoll sein. Passe die Mengen an Hunger, Aktivität und Bedarf an, z. B. mit Joghurt, Obst, Nüssen oder Brot. Essen und Gewicht verändern deine EP nicht.</p>';
 }
 function showFoodRecipe(id){
  const s=foodSlot(id);if(!s?.r){toast("Dieses Rezept ist nicht verfügbar.");return}
  const {r,plan,d,m,week}=s,totals=foodTotals(r,plan.portionFactor),factor=plan.portions*plan.portionFactor;
  const lines=r.ingredients.map(([key,g])=>'<li><span>'+esc(FOOD.ingredients[key].name)+'</span><strong>'+esc(foodAmount(key,g*factor))+'</strong></li>').join("");
- dialog(r.name,dayNames[d]+" · "+foodLabels[foodKinds[m]]+" · "+(m===2?"warm":"kalt")+" · "+r.minutes+" Min. (ggf. zusätzliche Kühlzeit)",'<div class="food-facts"><span><strong>~'+Math.round(totals.kcal/10)*10+'</strong> kcal</span><span><strong>~'+Math.round(totals.protein)+'</strong> g Protein</span><span><strong>~'+Math.round(totals.fiber)+'</strong> g Ballaststoffe</span></div><p class="panel-note">Nährwerte pro Person bei '+fmt(plan.portionFactor)+'× Rezeptportion · grob geschätzt</p><h3>Zutaten für '+plan.portions+' '+(plan.portions===1?"Person":"Personen")+'</h3><ul class="food-ingredients">'+lines+'</ul><p class="panel-note">Salz, Pfeffer und Gewürze nach Geschmack; Wasser zum Kochen nach Bedarf. '+foodPrice(totals.cost*plan.portions)+' Zutatenwert für diese Mengen.</p><h3>Zubereitung</h3><ol class="food-instructions">'+r.steps.map(t=>'<li>'+esc(t.trim())+'</li>').join("")+'</ol>'+(m!==2?'<p class="panel-note">Vorgekochte Zutaten rasch abkühlen und gekühlt aufbewahren bzw. transportieren. TK-Beeren nach Packungsangabe zubereiten und abkühlen lassen.</p>':'')+'<div class="form-actions">'+button("Tauschen","food-swap","sm",'data-id="'+id+'"')+button("Schließen","close","primary")+'</div>');
+ dialog(r.name,dayNames[d]+" · "+foodLabels[foodKinds[m]]+" · "+(m===2?"warm":"kalt")+" · "+r.minutes+" Min. (ggf. zusätzliche Kühlzeit)",'<div class="food-facts"><span><strong>~'+Math.round(totals.kcal/10)*10+'</strong> kcal</span><span><strong>~'+Math.round(totals.protein)+'</strong> g Protein</span><span><strong>~'+Math.round(totals.fiber)+'</strong> g Ballaststoffe</span></div><p class="panel-note">Nährwerte pro Person bei '+foodFactor(plan.portionFactor)+'× Rezeptportion · grob geschätzt</p><h3>Zutaten für '+plan.portions+' '+(plan.portions===1?"Person":"Personen")+'</h3><ul class="food-ingredients">'+lines+'</ul><p class="panel-note">Salz, Pfeffer und Gewürze nach Geschmack; Wasser zum Kochen nach Bedarf. '+foodPrice(totals.cost*plan.portions)+' Zutatenwert für diese Mengen.</p><h3>Zubereitung</h3><ol class="food-instructions">'+r.steps.map(t=>'<li>'+esc(t.trim())+'</li>').join("")+'</ol>'+(m!==2?'<p class="panel-note">Vorgekochte Zutaten rasch abkühlen und gekühlt aufbewahren bzw. transportieren. TK-Beeren nach Packungsangabe zubereiten und abkühlen lassen.</p>':'')+'<div class="form-actions">'+button("Tauschen","food-swap","sm",'data-id="'+id+'"')+button("Schließen","close","primary")+'</div>');
 }
 function showFoodSwap(id){
  const s=foodSlot(id);if(!s)return;
  const used=new Set(s.plan.slots.flat()),kind=foodKinds[s.m];
  const candidates=FOOD.recipes.filter(r=>r.meal===kind&&!used.has(r.id)&&foodEligible(r,state.nutritionPrefs)).sort((a,b)=>a.name.localeCompare(b.name,"de"));
  if(modal.open)modal.close();
- dialog("Gericht tauschen",dayNames[s.d]+" · "+foodLabels[kind],(candidates.length?'<div class="food-swap-list">'+candidates.map(r=>'<button class="food-swap-option" type="button" data-action="food-swap-confirm" data-id="'+id+':'+r.id+'"><strong>'+esc(r.name)+'</strong><small>'+r.minutes+' Min. · '+foodCategories[r.category]+'</small></button>').join("")+'</div>':'<p class="panel-note">Keine weiteren passenden Gerichte. Lockere bei Bedarf die Rezeptfilter unter Optionen.</p>')+'<div class="form-actions">'+button("Abbrechen","close","subtle")+'</div>');
+ dialog("Gericht tauschen",dayNames[s.d]+" · "+foodLabels[kind],(candidates.length?'<div class="food-swap-list">'+candidates.map(r=>'<button class="food-swap-option" type="button" data-action="food-swap-confirm" data-id="'+id+':'+r.id+'"><strong>'+esc(r.name)+'</strong><small>'+r.minutes+' Min. · '+foodCategories[r.category]+' · ~ '+foodKcal(foodTotals(r,s.plan.portionFactor).kcal)+'</small></button>').join("")+'</div>':'<p class="panel-note">Keine weiteren passenden Gerichte. Lockere bei Bedarf die Rezeptfilter unter Optionen.</p>')+'<div class="form-actions">'+button("Abbrechen","close","subtle")+'</div>');
 }
 function replaceFoodSlot(id){
  const parts=(id||"").split(":"),recipe=foodById.get(parts.pop()),s=foodSlot(parts.join(":"));if(!s||!recipe||recipe.meal!==foodKinds[s.m]||s.plan.slots.flat().includes(recipe.id)||!foodEligible(recipe,state.nutritionPrefs))return false;
@@ -281,6 +292,16 @@ async function copyFoodShopping(week){
  const value="Einkaufsliste "+foodShortDate(week)+" – "+foodShortDate(addDates(week,6))+"\n"+foodShop(plan).map(x=>(plan.checked.includes(x.key)?"✓ ":"□ ")+x.name+" – "+foodAmount(x.key,x.g)).join("\n");
  try{await navigator.clipboard.writeText(value);toast("Einkaufsliste kopiert.")}catch{if(modal.open)modal.close();dialog("Einkaufsliste kopieren","Markiere und kopiere den Text manuell.",'<textarea class="food-copy-text" readonly rows="12">'+esc(value)+'</textarea><div class="form-actions">'+button("Schließen","close","primary")+'</div>')}
 }
+
+function showFoodPlanPortions(){
+ const week=foodWeek(),p=ensureFoodWeek(week);
+ dialog("Portionen dieser Woche","Ändere die Mengen, ohne die Gerichte neu auszulosen. Die Einkaufsliste wird entsprechend neu berechnet.",formWrap("food-plan-portions-form",
+ '<input type="hidden" name="week" value="'+week+'">'+
+ field("fp-portions","Personen",'<select id="fp-portions" name="portions">'+[1,2,3,4,5,6].map(v=>'<option value="'+v+'" '+(v===p.portions?"selected":"")+'>'+v+'</option>').join("")+'</select>')+
+ field("fp-factor","Rezeptportion je Person",'<select id="fp-factor" name="portionFactor">'+foodPortionFactors.map(v=>'<option value="'+v+'" '+(v===p.portionFactor?"selected":"")+'>'+foodFactor(v)+'×</option>').join("")+'</select>')+
+ '<label class="check"><input type="checkbox" name="future" checked> Auch für künftige Wochen übernehmen</label><p class="panel-note">1× entspricht den kompakteren Basisportionen (im Rezeptpool ca. 1.800 kcal für drei Mahlzeiten im Tagesmittel). Das ist kein Tageslimit. Bei Hunger oder mehr Aktivität kannst du die Mengen erhöhen oder ergänzen. Die Häkchen der Einkaufsliste werden bei einer Mengenänderung zurückgesetzt.</p>'));
+}
+
 function showFoodPrefs(){
  const p=state.nutritionPrefs;
  const select=(name,values,current,labels)=>'<select id="nf-'+name+'" name="'+name+'">'+values.map((v,i)=>'<option value="'+v+'" '+(v===current?"selected":"")+'>'+labels[i]+'</option>').join("")+'</select>';
@@ -289,17 +310,17 @@ function showFoodPrefs(){
  field("nf-maxMinutes","Maximale Zubereitungszeit",select("maxMinutes",[0,15,20,30,40,50],p.maxMinutes,["Egal","15 Minuten","20 Minuten","30 Minuten","40 Minuten","50 Minuten"]))+
  '<p class="panel-note">Bei engen Filtern kann ein Platz frei bleiben. Abkühl- und Quellzeit können zusätzlich anfallen.</p>'+
  field("nf-portions","Für wie viele Personen?",select("portions",[1,2,3,4,5,6],p.portions,["1 Person","2 Personen","3 Personen","4 Personen","5 Personen","6 Personen"]))+
- field("nf-portionFactor","Portionsgröße pro Person",select("portionFactor",[1,1.25,1.5,1.75,2],p.portionFactor,["1× Basisportion","1,25×","1,5×","1,75×","2×"]))+
+ field("nf-portionFactor","Portionsgröße pro Person",select("portionFactor",foodPortionFactors,p.portionFactor,["1× Basisportion","1,1×","1,15×","1,25×","1,5×","1,75×","2×"]))+
  field("nf-exclude","Zutaten ausschließen (optional)",'<input id="nf-exclude" name="exclude" maxlength="200" value="'+esc(p.exclude)+'" placeholder="z. B. Champignons, Paprika">')+
  '<p class="panel-note">Kommagetrennte Wörter werden in Zutatennamen gesucht. Keine Garantie für Allergene oder Spuren; Produktetiketten prüfen.</p>'+
  field("nf-budget","Ungefähres Wochenbudget (€; 0 = egal)",'<input id="nf-budget" name="budget" type="number" step="1" min="0" max="2000" value="'+p.budget+'">')+
  '<p class="panel-note">Das Budget wird nur zum Vergleich angezeigt, nicht als strikter Filter. Portionsgrößen sind anpassbar; iss bei Hunger zusätzlich.</p>'));
 }
 function nutritionValid(s){
- if(s.nutritionPrefs!=null){const p=s.nutritionPrefs;if(typeof p!=="object"||typeof p.vegetarian!=="boolean"||![0,15,20,30,40,50].includes(p.maxMinutes)||!Number.isInteger(p.portions)||!num(p.portions,1,6)||![1,1.25,1.5,1.75,2].includes(p.portionFactor)||typeof p.exclude!=="string"||p.exclude.length>200||!num(p.budget,0,2000))return false}
+ if(s.nutritionPrefs!=null){const p=s.nutritionPrefs;if(typeof p!=="object"||typeof p.vegetarian!=="boolean"||![0,15,20,30,40,50].includes(p.maxMinutes)||!Number.isInteger(p.portions)||!num(p.portions,1,6)||!foodPortionFactors.includes(p.portionFactor)||typeof p.exclude!=="string"||p.exclude.length>200||!num(p.budget,0,2000))return false}
  if(s.mealPlans!=null){if(typeof s.mealPlans!=="object"||Array.isArray(s.mealPlans))return false;
  for(const [week,p] of Object.entries(s.mealPlans)){
-  if(!dateValid(week)||weekKey(week)!==week||!p||!Array.isArray(p.slots)||p.slots.length!==7||!p.slots.every(row=>Array.isArray(row)&&row.length===3&&row.every(id=>id===null||idValid(id)))||!Array.isArray(p.checked)||!p.checked.every(id=>idValid(id))||!Number.isInteger(p.portions)||!num(p.portions,1,6)||![1,1.25,1.5,1.75,2].includes(p.portionFactor)||!num(p.budget,0,2000))return false;
+  if(!dateValid(week)||weekKey(week)!==week||!p||!Array.isArray(p.slots)||p.slots.length!==7||!p.slots.every(row=>Array.isArray(row)&&row.length===3&&row.every(id=>id===null||idValid(id)))||!Array.isArray(p.checked)||!p.checked.every(id=>idValid(id))||!Number.isInteger(p.portions)||!num(p.portions,1,6)||!foodPortionFactors.includes(p.portionFactor)||!num(p.budget,0,2000))return false;
  }}
  return true;
 }
@@ -696,6 +717,7 @@ switch(a){
  case "food-shopping":showFoodShopping();break;
  case "food-copy":copyFoodShopping(id);break;
  case "food-prefs":showFoodPrefs();break;
+ case "food-plan-portions":showFoodPlanPortions();break;
  case "food-regenerate-prompt":confirmAction("Woche neu planen?","Die Gerichte und Häkchen dieser Woche werden ersetzt. Tagebuch, andere Wochen und EP bleiben erhalten.","food-regenerate",foodWeek());break;
  case "food-regenerate":if(id===foodWeek()){state.mealPlans[id]=makeFoodWeek(id,state.nutritionPrefs,uid());commit("Woche neu geplant.")}break;
  case "add-meal":addMeal();break;
@@ -708,9 +730,16 @@ switch(a){
 }});
 document.addEventListener("submit",ev=>{
  const f=ev.target,formId=f.getAttribute("id");
- if(!["settings-form","exercise-form","weight-form","meal-form","adjust-form","steps-form","swim-form","quest-result-form","nutrition-form"].includes(formId))return;
+ if(!["settings-form","exercise-form","weight-form","meal-form","adjust-form","steps-form","swim-form","quest-result-form","nutrition-form","food-plan-portions-form"].includes(formId))return;
  ev.preventDefault();
  const d=Object.fromEntries(new FormData(f));
+ if(formId==="food-plan-portions-form"){
+  const plan=state.mealPlans[d.week],portions=Number(d.portions),factor=Number(d.portionFactor);
+  if(!plan||!Number.isInteger(portions)||!num(portions,1,6)||!foodPortionFactors.includes(factor)){toast("Bitte Portionen überprüfen.");return}
+  if(plan.portions!==portions||plan.portionFactor!==factor){plan.portions=portions;plan.portionFactor=factor;plan.checked=[]}
+  if(d.future==="on"){state.nutritionPrefs.portions=portions;state.nutritionPrefs.portionFactor=factor}
+  commit("Portionen aktualisiert.");return;
+ }
  if(formId==="nutrition-form"){
   const prefs={vegetarian:d.vegetarian==="on",maxMinutes:Number(d.maxMinutes),portions:Number(d.portions),portionFactor:Number(d.portionFactor),exclude:String(d.exclude||"").trim(),budget:Number(d.budget||0)};
   if(!nutritionValid({nutritionPrefs:prefs})){toast("Bitte Optionen überprüfen.");return}

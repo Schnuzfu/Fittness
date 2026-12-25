@@ -40,7 +40,7 @@
  function begin(info,candidate=null,initialProfile=null){
   window.QF_REMOTE={state:info.state,revision:info.revision,transport,candidate,initialProfile:initialProfile??info.state?.profile??candidate?.profile,showApp,showError};
   if(!window.QF_REMOTE.initialProfile){showError("Kein gültiges Profil gefunden.");return}
-  const script=document.createElement("script");script.src="./app.js?v=3.2.0";script.onerror=()=>showError("Die Anwendung konnte nicht geladen werden.");document.body.appendChild(script)
+  const script=document.createElement("script");script.src="./app.js?v=3.2.2";script.onerror=()=>showError("Die Anwendung konnte nicht geladen werden.");document.body.appendChild(script)
  }
  try{
   const {data:sessionInfo,error:sessionError}=await client.auth.getSession();if(sessionError)throw sessionError;

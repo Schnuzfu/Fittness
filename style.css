@@ -106,3 +106,9 @@
  .food-foot{align-items:flex-start}
  .food-week-select{gap:7px}
 }
+/* Nutrition energy estimates: informative, not a goal or verdict. */
+.food-card-energy{font-size:12px;color:var(--text);font-weight:680;line-height:1.15}
+.food-day-energy{font-size:12px;font-weight:720;color:var(--text);white-space:nowrap;line-height:1.3}
+.food-day-energy.incomplete{white-space:normal;color:var(--muted)}
+.weekly-energy{color:var(--text)}
+@media(max-width:850px){.food-day-label{flex-wrap:wrap;justify-content:space-between}.food-day-energy{flex-basis:100%}}
