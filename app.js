@@ -285,8 +285,103 @@ function replaceFoodSlot(id){
 function showFoodShopping(){
  const week=foodWeek(),plan=ensureFoodWeek(week),items=foodShop(plan);
  const groups=[...new Set(items.map(x=>x.group))];
- dialog("Einkaufsliste",foodShortDate(week)+" – "+foodShortDate(addDates(week,6))+" · "+plan.portions+" "+(plan.portions===1?"Person":"Personen"),'<div class="food-shopping-summary"><strong>'+items.length+' Zutaten</strong><span>'+foodPrice(items.reduce((s,x)=>s+x.cost*x.g/1000,0))+' Zutatenwert</span></div><p class="panel-note">Zusammengefasste Mengen für alle geplanten Mahlzeiten. Prüfe deinen Vorrat und kaufe bei Bedarf Packungsgrößen. Änderungen am Plan setzen Häkchen zurück.</p><div class="food-shopping">'+groups.map(group=>'<h3>'+esc(group)+'</h3><div>'+items.filter(x=>x.group===group).map(x=>'<label class="food-shop-row"><input type="checkbox" data-shop-key="'+x.key+'" data-shop-week="'+week+'" '+(plan.checked.includes(x.key)?"checked":"")+'><span>'+esc(x.name)+'</span><strong>'+esc(foodAmount(x.key,x.g))+'</strong></label>').join("")+'</div>').join("")+'</div><div class="form-actions">'+button("Liste kopieren","food-copy","sm",'data-id="'+week+'"')+button("Schließen","close","primary")+'</div>');
+ dialog("Einkaufsliste",foodShortDate(week)+" – "+foodShortDate(addDates(week,6))+" · "+plan.portions+" "+(plan.portions===1?"Person":"Personen"),'<div class="food-shopping-summary"><strong>'+items.length+' Zutaten</strong><span>'+foodPrice(items.reduce((s,x)=>s+x.cost*x.g/1000,0))+' Zutatenwert</span></div><p class="panel-note">Zusammengefasste Mengen für alle geplanten Mahlzeiten. Prüfe deinen Vorrat und kaufe bei Bedarf Packungsgrößen. Änderungen am Plan setzen Häkchen zurück.</p><div class="food-shopping">'+groups.map(group=>'<h3>'+esc(group)+'</h3><div>'+items.filter(x=>x.group===group).map(x=>'<label class="food-shop-row"><input type="checkbox" data-shop-key="'+x.key+'" data-shop-week="'+week+'" '+(plan.checked.includes(x.key)?"checked":"")+'><span>'+esc(x.name)+'</span><strong>'+esc(foodAmount(x.key,x.g))+'</strong></label>').join("")+'</div>').join("")+'</div><div class="form-actions">'+button("Liste kopieren","food-copy","sm",'data-id="'+week+'"')+button("↓ PDF exportieren","food-pdf","primary",'data-id="'+week+'"')+button("Schließen","close","subtle")+'</div>');
 }
+// A small, dependency-free A4 PDF exporter. All PDF content is ASCII (WinAnsi
+// text encoded as hex strings), so byte offsets remain correct in any browser.
+function foodPdfHex(text){
+ const windows1252={"€":128,"‚":130,"„":132,"…":133,"‘":145,"’":146,"“":147,"”":148,"•":149,"–":150,"—":151};
+ return Array.from(String(text),c=>{
+  const n=c.codePointAt(0),b=windows1252[c]??(n>=32&&n<=255?n:63);
+  return b.toString(16).padStart(2,"0");
+ }).join("");
+}
+function foodPdfWrap(text,max=57){
+ const lines=[];let line="";
+ for(const word of String(text).split(/\s+/)){
+  if(line&&line.length+word.length+1>max){lines.push(line);line=""}
+  line+=(line?" ":"")+word;
+ }
+ if(line)lines.push(line);return lines.length?lines:[""];
+}
+function buildShoppingPdf(week,plan){
+ const items=foodShop(plan),groups=[...new Set(items.map(x=>x.group))],pages=[];
+ const formatDate=d=>new Intl.DateTimeFormat("de-DE",{day:"2-digit",month:"2-digit",year:"numeric",timeZone:"Europe/Berlin"}).format(new Date(d+"T12:00:00Z"));
+ const dateRange=formatDate(week)+" – "+formatDate(addDates(week,6));
+ let commands=[],y;
+ const text=(x,baseline,value,size=11,bold=false,color="0.13 0.18 0.15")=>{
+  commands.push(color+" rg BT /"+(bold?"F2":"F1")+" "+size+" Tf 1 0 0 1 "+x+" "+baseline+" Tm <"+foodPdfHex(value)+"> Tj ET");
+ };
+ const rule=(baseline)=>commands.push("0.84 0.87 0.84 RG 0.5 w 44 "+baseline+" m 551 "+baseline+" l S");
+ const page=()=>{
+  commands=[];pages.push(commands);
+  text(44,805,"QUESTFIT",10,true,"0.22 0.39 0.18");
+  text(44,774,"Einkaufsliste",25,true);
+  text(44,753,dateRange+"   |   "+plan.portions+" "+(plan.portions===1?"Person":"Personen")+"   |   "+foodFactor(plan.portionFactor)+"× Rezeptportion",11);
+  text(44,734,items.length+" Zutaten  ·  "+foodPrice(items.reduce((sum,x)=>sum+x.cost*x.g/1000,0))+" Zutatenwert (Schätzung)",10,false,"0.32 0.37 0.33");
+  rule(721);
+  text(64,706,"ZUTAT",9,true,"0.30 0.36 0.30");
+  text(422,706,"GESAMTMENGE",9,true,"0.30 0.36 0.30");
+  y=685;
+ };
+ const groupHeader=(group,continued=false)=>{
+  commands.push("0.92 0.95 0.91 rg 44 "+(y-5)+" 507 23 re f");
+  text(53,y+3,group+(continued?" (Fortsetzung)":""),11,true,"0.22 0.39 0.18");y-=26;
+ };
+ const row=(item,lines)=>{
+  const checked=plan.checked.includes(item.key);
+  commands.push("0.38 0.45 0.38 RG 0.8 w 47 "+(y-2)+" 11 11 re S");
+  if(checked)commands.push("0.18 0.43 0.20 RG 1.5 w 49 "+(y+3)+" m 51 "+(y+1)+" l 56 "+(y+7)+" l S");
+  lines.forEach((line,i)=>text(65,y-i*14,line,10.5,false,checked?"0.42 0.46 0.42":"0.13 0.18 0.15"));
+  text(422,y,foodAmount(item.key,item.g),10.5,true);
+  y-=Math.max(17,lines.length*14+3);rule(y+11);
+ };
+ page();
+ if(!items.length)text(44,y,"Keine Zutaten im aktuellen Wochenplan.",12);
+ for(const group of groups){
+  const entries=items.filter(x=>x.group===group);
+  if(y-26-Math.max(17,foodPdfWrap(entries[0].name).length*14+3)<61)page();
+  groupHeader(group);
+  for(const item of entries){
+   const lines=foodPdfWrap(item.name);
+   if(y-Math.max(17,lines.length*14+3)<61){page();groupHeader(group,true)}
+   row(item,lines);
+  }
+  y-=7;
+ }
+ // Page footers after pagination is known.
+ for(let i=0;i<pages.length;i++){
+  commands=pages[i];rule(49);
+  text(44,33,"Mengen sind Rezeptmengen, nicht Packungsgrößen. Vorrat vor dem Einkauf prüfen.",8.5,false,"0.36 0.40 0.36");
+  text(505,33,(i+1)+" / "+pages.length,9,true);
+ }
+ const objects=["<< /Type /Catalog /Pages 2 0 R >>",
+  "<< /Type /Pages /Count "+pages.length+" /Kids ["+pages.map((_,i)=>(5+i*2)+" 0 R").join(" ")+"] >>",
+  "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+  "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"];
+ pages.forEach((cmd,i)=>{
+  const stream=cmd.join("\n")+"\n";
+  objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents "+(6+i*2)+" 0 R >>");
+  objects.push("<< /Length "+stream.length+" >>\nstream\n"+stream+"endstream");
+ });
+ let pdf="%PDF-1.4\n",offsets=[0];
+ objects.forEach((object,i)=>{offsets.push(pdf.length);pdf+=(i+1)+" 0 obj\n"+object+"\nendobj\n"});
+ const xref=pdf.length;
+ pdf+="xref\n0 "+offsets.length+"\n0000000000 65535 f \n"+offsets.slice(1).map(offset=>String(offset).padStart(10,"0")+" 00000 n \n").join("")+"trailer\n<< /Size "+offsets.length+" /Root 1 0 R >>\nstartxref\n"+xref+"\n%%EOF\n";
+ return Uint8Array.from(pdf,c=>c.charCodeAt(0));
+}
+function downloadFoodShoppingPdf(week){
+ const plan=state.mealPlans[week];if(!plan)return;
+ try{
+  const blob=new Blob([buildShoppingPdf(week,plan)],{type:"application/pdf"});
+  const url=URL.createObjectURL(blob),link=document.createElement("a");
+  link.href=url;link.download="QuestFit-Einkaufsliste-"+week+".pdf";
+  link.style.display="none";document.body.appendChild(link);
+  try{link.click()}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),15000)}
+  toast("PDF-Einkaufsliste erstellt.");
+ }catch(error){toast("PDF konnte nicht erstellt werden. Bitte versuche es erneut.")}
+}
+
 async function copyFoodShopping(week){
  const plan=state.mealPlans[week];if(!plan)return;
  const value="Einkaufsliste "+foodShortDate(week)+" – "+foodShortDate(addDates(week,6))+"\n"+foodShop(plan).map(x=>(plan.checked.includes(x.key)?"✓ ":"□ ")+x.name+" – "+foodAmount(x.key,x.g)).join("\n");
@@ -716,6 +811,7 @@ switch(a){
  case "food-swap-confirm":replaceFoodSlot(id);break;
  case "food-shopping":showFoodShopping();break;
  case "food-copy":copyFoodShopping(id);break;
+ case "food-pdf":downloadFoodShoppingPdf(id);break;
  case "food-prefs":showFoodPrefs();break;
  case "food-plan-portions":showFoodPlanPortions();break;
  case "food-regenerate-prompt":confirmAction("Woche neu planen?","Die Gerichte und Häkchen dieser Woche werden ersetzt. Tagebuch, andere Wochen und EP bleiben erhalten.","food-regenerate",foodWeek());break;

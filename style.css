@@ -112,3 +112,7 @@
 .food-day-energy.incomplete{white-space:normal;color:var(--muted)}
 .weekly-energy{color:var(--text)}
 @media(max-width:850px){.food-day-label{flex-wrap:wrap;justify-content:space-between}.food-day-energy{flex-basis:100%}}
+
+/* Persistent release number below the QuestFit logo. */
+.brand .brand-version{margin-top:5px;font-size:11px;font-weight:600;letter-spacing:.15px;color:var(--muted)}
+.brand-icon{flex-shrink:0}
